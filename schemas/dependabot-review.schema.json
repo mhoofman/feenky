@@ -1,0 +1,26 @@
+{
+  "type": "object",
+  "properties": {
+    "verdict": {
+      "type": "string",
+      "enum": ["SAFE_TO_MERGE", "NEEDS_HUMAN"]
+    },
+    "risk_level": {
+      "type": "string",
+      "enum": ["low", "medium", "high"]
+    },
+    "release_impact": {
+      "type": "string",
+      "enum": ["none", "patch"]
+    },
+    "summary": {
+      "type": "string"
+    },
+    "concerns": {
+      "type": "array",
+      "items": { "type": "string" }
+    }
+  },
+  "required": ["verdict", "risk_level", "release_impact", "summary", "concerns"],
+  "additionalProperties": false
+}
