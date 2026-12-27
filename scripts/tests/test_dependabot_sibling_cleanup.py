@@ -157,9 +157,11 @@ class TestDependabotSiblingCleanup(unittest.TestCase):
             }
         ]
         stdout = io.StringIO()
-        with mock.patch.object(cleanup, "gh_exec", return_value=True) as mock_exec:
-            with redirect_stdout(stdout):
-                cleanup.execute(actions, repo="mhoofman/playtubes")
+        with (
+            mock.patch.object(cleanup, "gh_exec", return_value=True) as mock_exec,
+            redirect_stdout(stdout),
+        ):
+            cleanup.execute(actions, repo="mhoofman/playtubes")
 
         self.assertEqual(
             mock_exec.call_args_list,
@@ -188,11 +190,14 @@ class TestDependabotSiblingCleanup(unittest.TestCase):
         ]
         stdout = io.StringIO()
         stderr = io.StringIO()
-        with mock.patch.object(
-            cleanup, "gh_capture", return_value=("updated", "", 0)
-        ) as mock_cap:
-            with redirect_stdout(stdout), redirect_stderr(stderr):
-                cleanup.execute(rebase_actions, repo="mhoofman/playtubes")
+        with (
+            mock.patch.object(
+                cleanup, "gh_capture", return_value=("updated", "", 0)
+            ) as mock_cap,
+            redirect_stdout(stdout),
+            redirect_stderr(stderr),
+        ):
+            cleanup.execute(rebase_actions, repo="mhoofman/playtubes")
         mock_cap.assert_called_once_with(
             "pr", "update-branch", "96", "-R", "mhoofman/playtubes", "--rebase"
         )
@@ -202,26 +207,32 @@ class TestDependabotSiblingCleanup(unittest.TestCase):
         # Conflict 422 is non-fatal and silent on stderr
         stdout = io.StringIO()
         stderr = io.StringIO()
-        with mock.patch.object(
-            cleanup,
-            "gh_capture",
-            return_value=("", "HTTP 422: There are merge conflicts", 1),
+        with (
+            mock.patch.object(
+                cleanup,
+                "gh_capture",
+                return_value=("", "HTTP 422: There are merge conflicts", 1),
+            ),
+            redirect_stdout(stdout),
+            redirect_stderr(stderr),
         ):
-            with redirect_stdout(stdout), redirect_stderr(stderr):
-                cleanup.execute(rebase_actions, repo="mhoofman/playtubes")
+            cleanup.execute(rebase_actions, repo="mhoofman/playtubes")
         self.assertIn("Skipping rebase for PR #96", stdout.getvalue())
         self.assertEqual(stderr.getvalue(), "")
 
         # Unexpected 500 logs warning to stderr
         stdout = io.StringIO()
         stderr = io.StringIO()
-        with mock.patch.object(
-            cleanup,
-            "gh_capture",
-            return_value=("", "HTTP 500: Internal Server Error", 1),
+        with (
+            mock.patch.object(
+                cleanup,
+                "gh_capture",
+                return_value=("", "HTTP 500: Internal Server Error", 1),
+            ),
+            redirect_stdout(stdout),
+            redirect_stderr(stderr),
         ):
-            with redirect_stdout(stdout), redirect_stderr(stderr):
-                cleanup.execute(rebase_actions, repo="mhoofman/playtubes")
+            cleanup.execute(rebase_actions, repo="mhoofman/playtubes")
         self.assertIn("failed (exit 1)", stderr.getvalue())
 
 
