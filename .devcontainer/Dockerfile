@@ -1,4 +1,4 @@
-FROM mcr.microsoft.com/devcontainers/python:3.12-bookworm
+FROM mcr.microsoft.com/devcontainers/python:3.15-bookworm
 
 # Fast Python linter/formatter without polluting system Python site-packages
 COPY --from=ghcr.io/astral-sh/ruff:latest /ruff /usr/local/bin/ruff
