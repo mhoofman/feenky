@@ -1,5 +1,3 @@
-# Devcontainer runs as non-root user via "remoteUser": "vscode" in devcontainer.json
-# trivy:ignore:AVD-DS-0002
 FROM mcr.microsoft.com/devcontainers/python:3.12-bookworm
 
 # Fast Python linter/formatter without polluting system Python site-packages
@@ -25,3 +23,5 @@ RUN set -eux; \
         | tar -xz -C /usr/local/bin actionlint; \
     chmod +x /usr/local/bin/actionlint; \
     actionlint -version
+
+USER vscode
