@@ -9,6 +9,7 @@ sudo chown -R vscode:vscode /home/vscode/.gemini
 curl -fsSL https://antigravity.google/cli/install.sh | bash
 
 # Ensure ~/.local/bin is on PATH for interactive shells
+# shellcheck disable=SC2016
 AGY_PATH_LINE='export PATH="$HOME/.local/bin:$PATH"'
 grep -qF "$AGY_PATH_LINE" ~/.bashrc 2>/dev/null || echo "$AGY_PATH_LINE" >> ~/.bashrc
 grep -qF "$AGY_PATH_LINE" ~/.zshrc  2>/dev/null || echo "$AGY_PATH_LINE" >> ~/.zshrc

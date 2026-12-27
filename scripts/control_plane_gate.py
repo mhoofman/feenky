@@ -6,11 +6,11 @@ from __future__ import annotations
 import posixpath
 
 __all__ = [
-    "CONTROL_PLANE_PREFIXES",
     "CONTROL_PLANE_FILENAMES",
-    "normalize_path",
-    "is_traversal_path",
+    "CONTROL_PLANE_PREFIXES",
     "is_control_plane_path",
+    "is_traversal_path",
+    "normalize_path",
 ]
 
 CONTROL_PLANE_PREFIXES = (

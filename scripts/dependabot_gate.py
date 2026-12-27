@@ -24,8 +24,12 @@ if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
 from control_plane_gate import (  # noqa: E402
-    CONTROL_PLANE_FILENAMES,
-    CONTROL_PLANE_PREFIXES,
+    CONTROL_PLANE_FILENAMES as CONTROL_PLANE_FILENAMES,
+)
+from control_plane_gate import (  # noqa: E402
+    CONTROL_PLANE_PREFIXES as CONTROL_PLANE_PREFIXES,
+)
+from control_plane_gate import (  # noqa: E402
     is_control_plane_path,
     is_traversal_path,
     normalize_path,
@@ -272,8 +276,7 @@ def write_github_output(path: str | Path, result: dict[str, Any]) -> None:
     with open(path, "a", encoding="utf-8") as fh:
         fh.write(f"passed={passed}\n")
         fh.write(f"reasons<<{delim}\n")
-        for reason in result.get("reasons") or []:
-            fh.write(f"{reason}\n")
+        fh.writelines(f"{reason}\n" for reason in result.get("reasons") or [])
         fh.write(f"{delim}\n")
 
 

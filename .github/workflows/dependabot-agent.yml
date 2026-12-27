@@ -782,7 +782,7 @@ jobs:
           fi
 
           git diff --name-only "origin/${BASE_REF}...HEAD" > "${RUNNER_TEMP}/changed-files.txt"
-          NON_DEP_COMMITS=$(git log --format='%an' "origin/${BASE_REF}..HEAD" | grep -vx 'dependabot\[bot\]' | wc -l | tr -d '[:space:]' || true)
+          NON_DEP_COMMITS=$(git log --format='%an' "origin/${BASE_REF}..HEAD" | grep -cvx 'dependabot\[bot\]' || true)
           NON_DEP_COMMITS="${NON_DEP_COMMITS:-0}"
 
           python3 "$FEENKY_DIR/scripts/dependabot_gate.py" \

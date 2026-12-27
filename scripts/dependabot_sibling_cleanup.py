@@ -62,7 +62,7 @@ def _compare_prerelease(left: list[str], right: list[str]) -> int:
     if not left and right:
         return 1
 
-    for a, b in zip(left, right):
+    for a, b in zip(left, right, strict=False):
         if a == b:
             continue
         a_num = a.isdigit()

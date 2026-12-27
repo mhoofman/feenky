@@ -333,8 +333,7 @@ def write_github_output(path: str | Path, metadata: dict[str, Any]) -> None:
         "remediation_attempts",
     ]
     with open(path, "a", encoding="utf-8") as fh:
-        for key in keys:
-            fh.write(f"{key}={_format_output_value(metadata.get(key, ''))}\n")
+        fh.writelines(f"{key}={_format_output_value(metadata.get(key, ''))}\n" for key in keys)
 
 
 def main(argv: list[str] | None = None) -> int:
