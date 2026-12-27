@@ -1,13 +1,22 @@
 # Feenky
 
-Reusable, stack-agnostic GitHub Actions automation for Dependabot PR review, red-CI remediation, sibling PR cleanup, and headless [Antigravity CLI (`agy`)](https://antigravity.google) execution.
+`@mhoofman`'s multi-hat autonomous developer and maintainer platform, built on reusable GitHub Actions workflows, zero-dependency Python 3 stdlib guardrails, and headless [Antigravity CLI (`agy`)](https://antigravity.google) execution.
+
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the full charter, hat model, autonomy tiers, `ROADMAP.md` compass format, and standard label taxonomy.
 
 ## Design
 
-- **Repository CI is the source of truth** for builds, linters, security scans, and tests. Feenky does not duplicate language toolchains or app test secrets.
-- **Universal supply-chain gate (`scripts/dependabot_gate.py`)** enforces immutable control-plane protections (`.github/**`, `.gemini/**`, `.claude/**`, `.cursor/**`, `.codex/**`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `COPILOT.md`), configurable semver gating (`patch` | `minor` | `llm`), and dynamic manifest/lockfile diff-scope bounding during remediation.
+- **Repository CI is the source of truth** for builds, linters, security scans, and tests. Feenky inherits each target repo's `AGENTS.md`, `CODEOWNERS`, `SECURITY.md`, and `ROADMAP.md` without duplicating language toolchains or app secrets.
+- **Autonomy tiers keep risk explicit:**
+  - **Tier 0 (Observe & Advise):** Read-only plans, proposals, reviews, and digests (`allow-edits: "false"`).
+  - **Tier 1 (Propose & Iterate):** Branch-scoped PRs and bounded fixes; humans merge.
+  - **Tier 2 (Act & Merge):** Automated merges/actions only behind deterministic gates and green repo CI (currently the Dependabot Agent).
+- **Shared deterministic Python 3 stdlib gates** under `scripts/` (zero external dependencies, unit-tested under `scripts/tests/`):
+  - `scripts/control_plane_gate.py` — immutable control-plane path protection (`.github/**`, `.gemini/**`, `.claude/**`, `.cursor/**`, `.codex/**`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `COPILOT.md`).
+  - `scripts/actor_gate.py` — fail-closed actor and label-event authorization for public repos and ChatOps.
+  - `scripts/wip_gate.py` — WIP caps for open `feenky:proposal` issues and open non-Dependabot Feenky PRs.
+  - `scripts/dependabot_gate.py` — Dependabot semver gating and dynamic manifest/lockfile diff-scope bounding.
 - **Project nuance comes from repo docs** — `AGENTS.md`, `CLAUDE.md`, `.github/dependabot-policy.md`, and an optional `policy_file` input are injected into prompts alongside read-only `read_file` access during green-CI safety review (enforced clean working tree).
-- **Zero-dependency Python 3 helpers** under `scripts/` (stdlib only, unit-tested in this repo via `python3 -m unittest discover -s scripts/tests -v`).
 
 ## Usage
 

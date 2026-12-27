@@ -1,0 +1,67 @@
+# Feenky Architecture & Charter
+
+Feenky (`mhoofman/feenky`) is `@mhoofman`'s autonomous developer and maintainer surrogate across personal and open-source GitHub repositories. Because active development happens in bursts, Feenky bridges the quiet periods—keeping dependencies healthy, surfacing high-signal improvements, and executing approved work on a calm, bounded cadence.
+
+## Charter
+
+- **Repository rules win:** Feenky inherits each target repository's `AGENTS.md`, `CODEOWNERS`, `SECURITY.md`, and `ROADMAP.md` as its operating contract. Repository CI is always the source of truth for builds, tests, lints, and security scans.
+- **Fail-closed guardrails:** Every write-capable workflow relies on deterministic, zero-dependency Python 3 stdlib gates rather than prompt instructions alone.
+- **Human escalation over guessing:** When risk, ambiguity, or blast radius crosses a threshold, Feenky stops and escalates (`needs-human`, `dependabot:needs-human`, or `security:needs-human`, plus optional AWS SNS notification).
+
+## Hat Model & Autonomy Tiers
+
+Rather than one monolithic prompt, Feenky operates through narrowly-scoped **hats** paired with explicit **autonomy tiers**:
+
+| Tier | Mode | Capabilities | Safeguards |
+| --- | --- | --- | --- |
+| **Tier 0** | Observe & Advise | Plans, research proposals, PR reviews, fleet digests, comments, labels | `allow-edits: "false"`, clean working tree enforced by `actions/run-agy` |
+| **Tier 1** | Propose & Iterate | Branch-scoped PRs and bounded CI fixes on Feenky branches | Control-plane gate, actor gate, WIP caps; **human merges** |
+| **Tier 2** | Act & Merge | Auto-merge/act on routine maintenance | Deterministic policy gates + green repo CI required |
+
+| Hat | Tier | Status | Roadmap |
+| --- | --- | --- | --- |
+| **Janitor / Dependabot** | Tier 2 | Live (`.github/workflows/dependabot-agent.yml@v1`) | Baseline |
+| **Scout** | Tier 0 | Planned (biweekly read-only audits → `feenky:proposal` issues) | Stage 2 (#3) |
+| **Builder & `@feenky` ChatOps** | Tier 1 / 0 | Planned (`feenky:approved` → PR; `@feenky plan` / `implement` / `fix-ci`) | Stage 3 (#4) |
+| **Reviewer & CI Autofix** | Tier 0 / 1 | Planned (advisory reviews + opt-in `feenky:autofix`) | Stage 4 (#5) |
+| **Fleet Steward** | Tier 0 | Planned (multi-repo rollout & weekly patrol digest) | Stage 5 (#6) |
+
+## Shared Deterministic Guardrails
+
+All gates live under `scripts/`, use Python 3 standard library only, always exit `0` with structured JSON output (and optional `--github-output`), and have `unittest` coverage under `scripts/tests/`:
+
+- **[`scripts/control_plane_gate.py`](scripts/control_plane_gate.py):** Shared immutable path protection blocking automated edits to `.github/**`, `.gemini/**`, `.claude/**`, `.cursor/**`, `.codex/**`, and agent instruction files (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `COPILOT.md`).
+- **[`scripts/actor_gate.py`](scripts/actor_gate.py):** Verifies triggering actor logins, bot restrictions, `author_association`, and issue `labeled`/`unlabeled` event provenance (fail-closed) to prevent prompt injection on public repos and ChatOps triggers.
+- **[`scripts/wip_gate.py`](scripts/wip_gate.py):** Enforces WIP caps on open `feenky:proposal` issues (default `3`) and open non-Dependabot Feenky PRs (default `1`) so quiet periods never accumulate stale PR queues.
+- **[`scripts/dependabot_gate.py`](scripts/dependabot_gate.py):** Dependabot-specific supply-chain gate built on `control_plane_gate.py` (semver mode enforcement and dynamic manifest/lockfile diff bounding).
+- **[`scripts/check_pr_checks.py`](scripts/check_pr_checks.py):** Aggregates GitHub Check Runs and Commit Statuses, deduplicating reruns and ignoring self-checks.
+- **[`actions/run-agy/action.yml`](actions/run-agy/action.yml):** Headless Antigravity CLI composite action enforcing clean working trees on read-only (`allow-edits: "false"`) runs.
+
+## The "Compass" Convention (`ROADMAP.md`)
+
+Target repositories can include a lightweight `ROADMAP.md` sibling to `AGENTS.md` to steer Scout and Builder runs:
+
+```markdown
+# Roadmap
+
+## Approved Backlog
+- Concrete, ready-to-implement items (prefer linking issues).
+
+## Research Themes
+- Areas where Feenky Scout should look for improvements.
+
+## Non-Goals / Taste Guardrails
+- Patterns, dependencies, or features this repo intentionally avoids.
+```
+
+## Standard Label Taxonomy
+
+| Label | Purpose |
+| --- | --- |
+| `feenky:proposal` | Read-only improvement proposal opened by Scout (counts against proposal WIP cap) |
+| `feenky:approved` | Human-approved issue eligible for Builder (verified via `actor_gate.py`) |
+| `feenky:ready` | Feenky PR with passing CI, ready for human review (counts against PR WIP cap) |
+| `feenky:autofix` | Opt-in label enabling bounded CI autofix on a PR (counts against PR WIP cap) |
+| `needs-human` | General escalation requiring human judgment or intervention |
+| `dependabot:needs-human` | Dependabot PR escalated for human review |
+| `security:needs-human` | Security-sensitive PR escalated for human review |
