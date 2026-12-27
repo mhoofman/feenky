@@ -1,0 +1,8 @@
+# Sensitive paths requiring explicit human review (see AGENTS.md).
+# Intentionally omits a `*` catch-all so routine Dependabot PRs do not
+# generate noisy review-request notifications.
+/.github/ @mhoofman
+/actions/ @mhoofman
+/scripts/ @mhoofman
+/schemas/ @mhoofman
+/.devcontainer/Dockerfile @mhoofman
