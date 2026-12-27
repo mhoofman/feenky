@@ -31,6 +31,7 @@ Run relevant checks locally before pushing or opening a PR:
 
 - **Prefer `gh` CLI** (authenticated via `GH_TOKEN`) for GitHub PR, Actions, and release operations.
 - **Keep `main` history linear:** Merge PRs via rebase (`gh pr merge --rebase`).
+- **Use Conventional Commit titles:** Prefix commits/PRs with `feat:`, `fix:`, `security:`, `perf:`, `refactor:`, `revert:`, `deps:`, `docs:`, `ci:`, `build:`, `test:`, `style:`, or `chore:` (append `!:` for breaking changes) so `release-please` classifies bumps and changelog sections accurately.
 - **Ask before destructive or release-affecting actions:** Confirm before rewriting git history, force-pushing, pushing `v*` release tags, or moving the floating `v1` tag.
 - **Zero-dependency Python:** Keep `scripts/` strictly Python 3 standard library only (no third-party pip packages) so caller runners require no pip installs.
 - **Protect the control plane:** Never weaken immutable control-plane path protections (`scripts/control_plane_gate.py`, `scripts/dependabot_gate.py`) or read-only `agy` working-tree checks (`actions/run-agy/action.yml`).
@@ -38,7 +39,8 @@ Run relevant checks locally before pushing or opening a PR:
 
 ## Releases & Tagging
 
-- **SemVer tags (`vX.Y.Z`):** Pushing a `vX.Y.Z` tag triggers @.github/workflows/release.yml to publish a GitHub Release with generated release notes. Tags containing `-` (e.g., `v1.1.0-rc.1`) are marked as prereleases automatically.
-- **Floating major tag (`v1`):** Update `v1` only for backward-compatible, stable `v1.x.y` releases. Never point `v1` at prereleases or breaking changes.
-- **Standard labels:** `semver:patch`, `semver:minor`, `semver:major`, `changelog:ignore`, `auto-release:patch`, `dependabot:needs-human`, `security:needs-human`.
+- **`release-please` automation:** @.github/workflows/release-please.yml (configured via @release-please-config.json and @.release-please-manifest.json) maintains a Release PR that updates @VERSION and @CHANGELOG.md from Conventional Commits. Merging the Release PR creates the `vX.Y.Z` tag and GitHub Release.
+- **Floating major tag (`v1`):** Stable `vX.Y.Z` releases automatically advance the corresponding floating major tag (`vN`, e.g., `v1`). Prereleases containing `-` (e.g., `v1.1.0-rc.1`) never move floating major tags.
+- **Manual version override:** Add a `Release-As: X.Y.Z` footer to a commit when you need to override the computed SemVer bump.
+- **Escalation labels:** `dependabot:needs-human`, `security:needs-human`.
 - **Secrets:** Never commit secrets, API keys, or GitHub App private keys.
