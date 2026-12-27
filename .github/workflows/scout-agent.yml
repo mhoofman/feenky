@@ -1,0 +1,380 @@
+name: Scout Agent
+
+on:
+  workflow_call:
+    inputs:
+      dry_run:
+        description: "Override SCOUT_DRY_RUN repo variable ('true' or 'false'; blank uses repo var or 'true')"
+        type: string
+        required: false
+        default: ""
+      focus:
+        description: "Audit focus: auto, research, process, or feature"
+        type: string
+        required: false
+        default: "auto"
+      max_open_proposals:
+        description: "Maximum open feenky:proposal issues before short-circuiting (default: 3)"
+        type: string
+        required: false
+        default: ""
+      max_proposals_per_run:
+        description: "Maximum new proposal issues opened per run (default: 2)"
+        type: string
+        required: false
+        default: ""
+      gemini_model:
+        description: "Override GEMINI_MODEL repo variable (blank uses repo var or 'gemini-4-hydrogen')"
+        type: string
+        required: false
+        default: ""
+      policy_file:
+        description: "Optional repo-relative markdown policy file injected into prompts"
+        type: string
+        required: false
+        default: ""
+      app_client_id:
+        description: "Optional GitHub App client ID (overrides APP_CLIENT_ID var)"
+        type: string
+        required: false
+        default: ""
+      aws_notify_role_arn:
+        description: "Optional AWS IAM role ARN for OIDC SNS notifications (overrides AWS_NOTIFY_ROLE_ARN var)"
+        type: string
+        required: false
+        default: ""
+      sns_topic_arn:
+        description: "Optional AWS SNS topic ARN for proposal summaries (overrides SNS_TOPIC_ARN var)"
+        type: string
+        required: false
+        default: ""
+      aws_region:
+        description: "Optional AWS region for SNS notifications (default: us-east-1)"
+        type: string
+        required: false
+        default: ""
+    secrets:
+      GEMINI_API_KEY:
+        description: "Google AI Studio GEMINI_API_KEY for headless agy"
+        required: true
+      APP_PRIVATE_KEY:
+        description: "Optional GitHub App private key for bot-authored issues"
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  scout:
+    runs-on: ubuntu-latest
+    concurrency:
+      group: scout-agent
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      issues: write
+      id-token: write
+
+    steps:
+      - name: Fetch Feenky scripts and schemas
+        env:
+          WORKFLOW_REPO: ${{ job.workflow_repository }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          FEENKY_DIR="${RUNNER_TEMP}/feenky"
+          rm -rf "$FEENKY_DIR"
+          git init -q "$FEENKY_DIR"
+          git -C "$FEENKY_DIR" fetch -q --depth 1 "https://github.com/${WORKFLOW_REPO}.git" "$WORKFLOW_SHA"
+          git -C "$FEENKY_DIR" checkout -q FETCH_HEAD
+          echo "FEENKY_DIR=${FEENKY_DIR}" >> "$GITHUB_ENV"
+
+      - name: Checkout target repository default branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 30
+
+      - name: Mint GitHub App token (optional)
+        id: app_token
+        if: (inputs.app_client_id || vars.APP_CLIENT_ID) != ''
+        continue-on-error: true
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ inputs.app_client_id || vars.APP_CLIENT_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          permission-contents: read
+          permission-issues: write
+
+      - name: Preflight and WIP-cap check
+        id: preflight
+        env:
+          GH_TOKEN: ${{ steps.app_token.outputs.token || github.token }}
+          REPO: ${{ github.repository }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          INPUT_FOCUS: ${{ inputs.focus }}
+          INPUT_MAX_OPEN: ${{ inputs.max_open_proposals }}
+          INPUT_MAX_PER_RUN: ${{ inputs.max_proposals_per_run }}
+          INPUT_POLICY_FILE: ${{ inputs.policy_file }}
+          INPUT_AWS_NOTIFY_ROLE_ARN: ${{ inputs.aws_notify_role_arn }}
+          INPUT_SNS_TOPIC_ARN: ${{ inputs.sns_topic_arn }}
+          INPUT_AWS_REGION: ${{ inputs.aws_region }}
+          VAR_DRY_RUN: ${{ vars.SCOUT_DRY_RUN || 'true' }}
+          VAR_MAX_OPEN: ${{ vars.SCOUT_MAX_OPEN_PROPOSALS || '3' }}
+          VAR_MAX_PER_RUN: ${{ vars.SCOUT_MAX_PROPOSALS_PER_RUN || '2' }}
+          VAR_AWS_NOTIFY_ROLE_ARN: ${{ vars.AWS_NOTIFY_ROLE_ARN || '' }}
+          VAR_SNS_TOPIC_ARN: ${{ vars.SNS_TOPIC_ARN || '' }}
+          VAR_AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
+        run: |
+          set -euo pipefail
+
+          DRY_RUN="${INPUT_DRY_RUN:-$VAR_DRY_RUN}"
+          [[ -z "$DRY_RUN" ]] && DRY_RUN="true"
+          FOCUS="${INPUT_FOCUS:-auto}"
+          [[ -z "$FOCUS" ]] && FOCUS="auto"
+          MAX_OPEN="${INPUT_MAX_OPEN:-$VAR_MAX_OPEN}"
+          [[ -z "$MAX_OPEN" ]] && MAX_OPEN="3"
+          MAX_PER_RUN="${INPUT_MAX_PER_RUN:-$VAR_MAX_PER_RUN}"
+          [[ -z "$MAX_PER_RUN" ]] && MAX_PER_RUN="2"
+          AWS_NOTIFY_ROLE_ARN="${INPUT_AWS_NOTIFY_ROLE_ARN:-$VAR_AWS_NOTIFY_ROLE_ARN}"
+          SNS_TOPIC_ARN="${INPUT_SNS_TOPIC_ARN:-$VAR_SNS_TOPIC_ARN}"
+          AWS_REGION="${INPUT_AWS_REGION:-$VAR_AWS_REGION}"
+          [[ -z "$AWS_REGION" ]] && AWS_REGION="us-east-1"
+
+          gh api --paginate "repos/${REPO}/issues?state=open&per_page=100" \
+            --jq '.' | jq -s 'add // []' > "${RUNNER_TEMP}/open-issues.json"
+
+          python3 "$FEENKY_DIR/scripts/wip_gate.py" \
+            --issues-json "${RUNNER_TEMP}/open-issues.json" \
+            --max-proposals "$MAX_OPEN" \
+            --output-json "${RUNNER_TEMP}/wip-gate.json"
+
+          cat "${RUNNER_TEMP}/wip-gate.json"
+          ALLOWED=$(jq -r '.allowed' "${RUNNER_TEMP}/wip-gate.json")
+          REMAINING=$(jq -r '.proposals.remaining' "${RUNNER_TEMP}/wip-gate.json")
+
+          if [[ "$ALLOWED" != "true" || "$REMAINING" -le 0 ]]; then
+            REASON=$(jq -r '.reasons | join("; ")' "${RUNNER_TEMP}/wip-gate.json")
+            echo "Scout skipped by WIP gate: ${REASON}"
+            echo "### Feenky Scout skipped" >> "$GITHUB_STEP_SUMMARY"
+            echo "$REASON" >> "$GITHUB_STEP_SUMMARY"
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          EFFECTIVE_MAX_NEW="$MAX_PER_RUN"
+          if [[ "$REMAINING" -lt "$EFFECTIVE_MAX_NEW" ]]; then
+            EFFECTIVE_MAX_NEW="$REMAINING"
+          fi
+          if [[ "$EFFECTIVE_MAX_NEW" -le 0 ]]; then
+            echo "Scout skipped: effective max new proposals is ${EFFECTIVE_MAX_NEW}"
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          {
+            echo "should_run=true"
+            echo "dry_run=$DRY_RUN"
+            echo "focus=$FOCUS"
+            echo "effective_max_new=$EFFECTIVE_MAX_NEW"
+            echo "policy_file=$INPUT_POLICY_FILE"
+            echo "aws_notify_role_arn=$AWS_NOTIFY_ROLE_ARN"
+            echo "sns_topic_arn=$SNS_TOPIC_ARN"
+            echo "aws_region=$AWS_REGION"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build Scout context and prompt
+        if: steps.preflight.outputs.should_run == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app_token.outputs.token || github.token }}
+          REPO: ${{ github.repository }}
+          FOCUS: ${{ steps.preflight.outputs.focus }}
+          EFFECTIVE_MAX_NEW: ${{ steps.preflight.outputs.effective_max_new }}
+          POLICY_FILE: ${{ steps.preflight.outputs.policy_file }}
+        run: |
+          set -euo pipefail
+
+          gh api "repos/${REPO}/issues?state=closed&labels=feenky:proposal&sort=updated&direction=desc&per_page=15" \
+            > "${RUNNER_TEMP}/closed-raw.json" 2>/dev/null || echo '[]' > "${RUNNER_TEMP}/closed-raw.json"
+
+          python3 - "$REPO" "${RUNNER_TEMP}/closed-raw.json" "${RUNNER_TEMP}/closed-proposals.json" <<'PY'
+          import json, subprocess, sys
+          from pathlib import Path
+
+          repo, src, dst = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3])
+          items = json.loads(src.read_text(encoding="utf-8"))
+          enriched = []
+          for item in items if isinstance(items, list) else []:
+              if not isinstance(item, dict) or "pull_request" in item:
+                  continue
+              num = item.get("number")
+              comments = []
+              if isinstance(num, int):
+                  res = subprocess.run(
+                      ["gh", "api", f"repos/{repo}/issues/{num}/comments?per_page=3"],
+                      text=True,
+                      capture_output=True,
+                  )
+                  if res.returncode == 0:
+                      try:
+                          loaded = json.loads(res.stdout)
+                          if isinstance(loaded, list):
+                              comments = loaded[-3:]
+                      except json.JSONDecodeError:
+                          pass
+              enriched.append({"number": num, "title": item.get("title", ""), "comments": comments})
+          dst.write_text(json.dumps(enriched), encoding="utf-8")
+          PY
+
+          git log -n 25 --oneline > "${RUNNER_TEMP}/git-log.txt"
+
+          POLICY_ARGS=()
+          if [[ -n "$POLICY_FILE" ]]; then
+            POLICY_ARGS+=(--policy-file "$POLICY_FILE")
+          fi
+
+          python3 "$FEENKY_DIR/scripts/scout_proposals.py" build-prompt \
+            --repo "$REPO" \
+            --repo-root "$PWD" \
+            --focus "$FOCUS" \
+            --max-proposals "$EFFECTIVE_MAX_NEW" \
+            --git-log-file "${RUNNER_TEMP}/git-log.txt" \
+            --open-issues-json "${RUNNER_TEMP}/open-issues.json" \
+            --closed-proposals-json "${RUNNER_TEMP}/closed-proposals.json" \
+            "${POLICY_ARGS[@]}" \
+            --output-file "${RUNNER_TEMP}/scout-prompt.txt"
+
+      - name: Run read-only agy Scout audit
+        id: agy_scout
+        if: steps.preflight.outputs.should_run == 'true'
+        uses: mhoofman/feenky/actions/run-agy@v1
+        with:
+          prompt-file: ${{ runner.temp }}/scout-prompt.txt
+          model: ${{ inputs.gemini_model || vars.GEMINI_MODEL || 'gemini-4-hydrogen' }}
+          fallback-models: gemini-4-hydrogen,gemini-3.8-flash
+          effort: high
+          timeout: 5m
+          allow-edits: "false"
+          json-schema-file: ${{ runner.temp }}/feenky/schemas/scout-proposal.schema.json
+          gemini-api-key: ${{ secrets.GEMINI_API_KEY }}
+          output-file: ${{ runner.temp }}/agy-scout.json
+
+      - name: Filter, deduplicate, and publish proposals
+        id: publish
+        if: steps.preflight.outputs.should_run == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app_token.outputs.token || github.token }}
+          REPO: ${{ github.repository }}
+          DRY_RUN: ${{ steps.preflight.outputs.dry_run }}
+          EFFECTIVE_MAX_NEW: ${{ steps.preflight.outputs.effective_max_new }}
+          AGY_MODEL: ${{ steps.agy_scout.outputs.model-used }}
+          STRUCTURED_JSON: ${{ steps.agy_scout.outputs.structured-output }}
+        run: |
+          set -euo pipefail
+
+          printf '%s\n' "$STRUCTURED_JSON" > "${RUNNER_TEMP}/scout-structured.json"
+
+          python3 "$FEENKY_DIR/scripts/scout_proposals.py" prepare-issues \
+            --structured-json "${RUNNER_TEMP}/scout-structured.json" \
+            --open-issues-json "${RUNNER_TEMP}/open-issues.json" \
+            --closed-proposals-json "${RUNNER_TEMP}/closed-proposals.json" \
+            --max-new "$EFFECTIVE_MAX_NEW" \
+            --model-used "$AGY_MODEL" \
+            --output-json "${RUNNER_TEMP}/scout-plan.json"
+
+          cat "${RUNNER_TEMP}/scout-plan.json"
+          SELECTED_COUNT=$(jq -r '.selected | length' "${RUNNER_TEMP}/scout-plan.json")
+          SUMMARY_TEXT=$(jq -r '.summary // ""' "${RUNNER_TEMP}/scout-plan.json")
+
+          if [[ "$DRY_RUN" == "true" ]]; then
+            {
+              echo "### Feenky Scout [DRY RUN]"
+              echo ""
+              echo "${SUMMARY_TEXT:-No summary returned.}"
+              echo ""
+              echo "Would open **${SELECTED_COUNT}** proposal issue(s):"
+              jq -r '.selected[] | "- **\(.title)** (`\(.labels | join(", "))`)"' "${RUNNER_TEMP}/scout-plan.json"
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "created_count=0" >> "$GITHUB_OUTPUT"
+            echo "created_summary=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [[ "$SELECTED_COUNT" -eq 0 ]]; then
+            {
+              echo "### Feenky Scout"
+              echo ""
+              echo "Opened **0** new proposal issues."
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "created_count=0" >> "$GITHUB_OUTPUT"
+            echo "created_summary=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          gh label create "feenky:proposal" -R "$REPO" --color "5319e7" --description "Autonomous improvement proposal opened by Feenky Scout" --force
+          gh label create "research" -R "$REPO" --color "c5def5" --description "Ecosystem or architecture research proposal" --force
+          gh label create "process" -R "$REPO" --color "bfdadc" --description "Engineering process or CI/CD improvement" --force
+          gh label create "feature" -R "$REPO" --color "a2eeef" --description "New feature or capability proposal" --force
+
+          CREATED_URLS=""
+          for idx in $(seq 0 $((SELECTED_COUNT - 1))); do
+            TITLE=$(jq -r ".selected[${idx}].title" "${RUNNER_TEMP}/scout-plan.json")
+            LABELS=$(jq -r ".selected[${idx}].labels | join(\",\")" "${RUNNER_TEMP}/scout-plan.json")
+            BODY_FILE="${RUNNER_TEMP}/proposal-${idx}.md"
+            jq -r ".selected[${idx}].body" "${RUNNER_TEMP}/scout-plan.json" > "$BODY_FILE"
+            URL=$(gh issue create -R "$REPO" --title "$TITLE" --label "$LABELS" --body-file "$BODY_FILE")
+            echo "Created proposal issue: ${URL}"
+            CREATED_URLS="${CREATED_URLS}- ${TITLE}: ${URL}"$'\n'
+          done
+
+          {
+            echo "### Feenky Scout"
+            echo ""
+            echo "Opened **${SELECTED_COUNT}** proposal issue(s):"
+            printf '%s\n' "$CREATED_URLS"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          DELIM="SCOUT_OUT_${RANDOM}_${RANDOM}_$$"
+          {
+            echo "created_count=${SELECTED_COUNT}"
+            echo "created_summary<<${DELIM}"
+            printf '%s' "$CREATED_URLS"
+            echo "$DELIM"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Configure AWS credentials for optional SNS summary
+        id: aws_creds
+        if: steps.preflight.outputs.should_run == 'true' && steps.preflight.outputs.dry_run != 'true' && steps.publish.outputs.created_count != '0' && steps.preflight.outputs.aws_notify_role_arn != '' && steps.preflight.outputs.sns_topic_arn != ''
+        continue-on-error: true
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ steps.preflight.outputs.aws_notify_role_arn }}
+          aws-region: ${{ steps.preflight.outputs.aws_region }}
+
+      - name: Send optional SNS summary
+        if: steps.preflight.outputs.should_run == 'true' && steps.preflight.outputs.dry_run != 'true' && steps.publish.outputs.created_count != '0' && steps.preflight.outputs.sns_topic_arn != '' && steps.aws_creds.outcome == 'success'
+        continue-on-error: true
+        env:
+          REPO: ${{ github.repository }}
+          SNS_TOPIC_ARN: ${{ steps.preflight.outputs.sns_topic_arn }}
+          CREATED_COUNT: ${{ steps.publish.outputs.created_count }}
+          CREATED_SUMMARY: ${{ steps.publish.outputs.created_summary }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          SUBJECT="[${REPO}] Feenky Scout opened ${CREATED_COUNT} proposal(s)"
+          SUBJECT="${SUBJECT:0:99}"
+          MESSAGE=$(cat <<EOF
+          Feenky Scout opened ${CREATED_COUNT} new proposal issue(s) in ${REPO}:
+
+          ${CREATED_SUMMARY}
+          Run: ${RUN_URL}
+          EOF
+          )
+          aws sns publish \
+            --topic-arn "$SNS_TOPIC_ARN" \
+            --subject "$SUBJECT" \
+            --message "$MESSAGE" || echo "::warning::Failed to publish Scout SNS notification"
