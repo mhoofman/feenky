@@ -84,7 +84,43 @@ jobs:
       APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
 ```
 
-### 3. Standalone `run-agy` Action
+### 3. Scout Hat (Scheduled Read-Only Audits)
+
+Create `.github/workflows/scout-agent.yml` in a target repository to run biweekly Tier 0 audits (short-circuited by `scripts/wip_gate.py` when open `feenky:proposal` issues reach the cap):
+
+```yaml
+name: Feenky Scout
+
+on:
+  schedule:
+    - cron: "0 13 1,15 * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        type: choice
+        options: ["", "true", "false"]
+        default: "true"
+      focus:
+        type: choice
+        options: ["auto", "research", "process", "feature"]
+        default: "auto"
+
+jobs:
+  scout:
+    permissions:
+      contents: read
+      issues: write
+      id-token: write
+    uses: mhoofman/feenky/.github/workflows/scout-agent.yml@v1
+    with:
+      dry_run: ${{ inputs.dry_run || '' }}
+      focus: ${{ inputs.focus || 'auto' }}
+    secrets:
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+```
+
+### 4. Standalone `run-agy` Action
 
 You can also invoke the headless Antigravity CLI composite action directly:
 

@@ -21,7 +21,7 @@ Rather than one monolithic prompt, Feenky operates through narrowly-scoped **hat
 | Hat | Tier | Status | Roadmap |
 | --- | --- | --- | --- |
 | **Janitor / Dependabot** | Tier 2 | Live (`.github/workflows/dependabot-agent.yml@v1`) | Baseline |
-| **Scout** | Tier 0 | Planned (biweekly read-only audits → `feenky:proposal` issues) | Stage 2 (#3) |
+| **Scout** | Tier 0 | Implemented (`.github/workflows/scout-agent.yml`, `schemas/scout-proposal.schema.json`) | Stage 2 (#3) |
 | **Builder & `@feenky` ChatOps** | Tier 1 / 0 | Planned (`feenky:approved` → PR; `@feenky plan` / `implement` / `fix-ci`) | Stage 3 (#4) |
 | **Reviewer & CI Autofix** | Tier 0 / 1 | Planned (advisory reviews + opt-in `feenky:autofix`) | Stage 4 (#5) |
 | **Fleet Steward** | Tier 0 | Planned (multi-repo rollout & weekly patrol digest) | Stage 5 (#6) |
@@ -35,6 +35,7 @@ All gates live under `scripts/`, use Python 3 standard library only, always exit
 - **[`scripts/wip_gate.py`](scripts/wip_gate.py):** Enforces WIP caps on open `feenky:proposal` issues (default `3`) and open non-Dependabot Feenky PRs (default `1`) so quiet periods never accumulate stale PR queues.
 - **[`scripts/dependabot_gate.py`](scripts/dependabot_gate.py):** Dependabot-specific supply-chain gate built on `control_plane_gate.py` (semver mode enforcement and dynamic manifest/lockfile diff bounding).
 - **[`scripts/check_pr_checks.py`](scripts/check_pr_checks.py):** Aggregates GitHub Check Runs and Commit Statuses, deduplicating reruns and ignoring self-checks.
+- **[`scripts/scout_proposals.py`](scripts/scout_proposals.py):** Builds read-only Scout audit prompts (with `ROADMAP.md` non-goals and closed proposal comments for taste alignment), deduplicates proposals, and renders `feenky:proposal` issue bodies.
 - **[`actions/run-agy/action.yml`](actions/run-agy/action.yml):** Headless Antigravity CLI composite action enforcing clean working trees on read-only (`allow-edits: "false"`) runs.
 
 ## The "Compass" Convention (`ROADMAP.md`)
