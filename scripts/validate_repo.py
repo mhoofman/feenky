@@ -53,10 +53,16 @@ def _check_bash_step(step: dict[str, Any], label: str) -> None:
 
 
 def validate_json_schemas() -> None:
-    schema_path = REPO_ROOT / "schemas/dependabot-review.schema.json"
-    with schema_path.open("r", encoding="utf-8") as fh:
-        json.load(fh)
-    print(f"OK JSON: {schema_path.relative_to(REPO_ROOT)}")
+    json_files = (
+        "schemas/dependabot-review.schema.json",
+        "release-please-config.json",
+        ".release-please-manifest.json",
+    )
+    for rel in json_files:
+        json_path = REPO_ROOT / rel
+        with json_path.open("r", encoding="utf-8") as fh:
+            json.load(fh)
+        print(f"OK JSON: {rel}")
 
 
 def smoke_test_run_agy_extractor() -> None:
