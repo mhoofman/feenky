@@ -15,26 +15,24 @@ import os
 import posixpath
 import random
 import re
+import sys
 from pathlib import Path
 from typing import Any
 
-VALID_MODES = ("merge", "remediation")
-VALID_SEMVER_MODES = ("patch", "minor", "llm")
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
 
-CONTROL_PLANE_PREFIXES = (
-    ".github/",
-    ".gemini/",
-    ".claude/",
-    ".cursor/",
-    ".codex/",
+from control_plane_gate import (  # noqa: E402
+    CONTROL_PLANE_FILENAMES,
+    CONTROL_PLANE_PREFIXES,
+    is_control_plane_path,
+    is_traversal_path,
+    normalize_path,
 )
 
-CONTROL_PLANE_FILENAMES = {
-    "agents.md",
-    "claude.md",
-    "gemini.md",
-    "copilot.md",
-}
+VALID_MODES = ("merge", "remediation")
+VALID_SEMVER_MODES = ("patch", "minor", "llm")
 
 WORKFLOW_FILE_REGEX = re.compile(r"^\.github/workflows/[^/]+\.ya?ml$")
 
@@ -66,29 +64,6 @@ MANIFEST_LOCK_PATTERNS = (
     "*Dockerfile*",
     "*.tf",
 )
-
-
-def normalize_path(path: str) -> str:
-    cleaned = str(path or "").strip().replace("\\", "/")
-    while cleaned.startswith("./"):
-        cleaned = cleaned[2:]
-    if not cleaned:
-        return ""
-    norm = posixpath.normpath(cleaned)
-    return "" if norm == "." else norm
-
-
-def is_traversal_path(path: str) -> bool:
-    parts = path.split("/")
-    return path.startswith("/") or ".." in parts
-
-
-def is_control_plane_path(path: str) -> bool:
-    lower = path.lower()
-    if any(lower.startswith(prefix) for prefix in CONTROL_PLANE_PREFIXES):
-        return True
-    basename = posixpath.basename(lower)
-    return basename in CONTROL_PLANE_FILENAMES
 
 
 def _matches_manifest_pattern(basename: str) -> bool:
