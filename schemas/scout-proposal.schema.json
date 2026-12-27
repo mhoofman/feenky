@@ -1,0 +1,42 @@
+{
+  "type": "object",
+  "properties": {
+    "summary": { "type": "string" },
+    "proposals": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "title": { "type": "string" },
+          "category": { "type": "string", "enum": ["research", "process", "feature"] },
+          "problem": { "type": "string" },
+          "proposal": { "type": "string" },
+          "affected_files": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "effort": { "type": "string", "enum": ["small", "medium", "large"] },
+          "risk": { "type": "string", "enum": ["low", "medium", "high"] },
+          "autonomy_tier": { "type": "string", "enum": ["tier-0", "tier-1", "tier-2"] }
+        },
+        "required": [
+          "title",
+          "category",
+          "problem",
+          "proposal",
+          "affected_files",
+          "effort",
+          "risk",
+          "autonomy_tier"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "skipped_reasons": {
+      "type": "array",
+      "items": { "type": "string" }
+    }
+  },
+  "required": ["summary", "proposals", "skipped_reasons"],
+  "additionalProperties": false
+}

@@ -53,8 +53,12 @@ def _check_bash_step(step: dict[str, Any], label: str) -> None:
 
 
 def validate_json_schemas() -> None:
+    schema_files = [
+        str(Path(p).relative_to(REPO_ROOT))
+        for p in sorted(glob.glob(str(REPO_ROOT / "schemas/*.json")))
+    ]
     json_files = (
-        "schemas/dependabot-review.schema.json",
+        *schema_files,
         "release-please-config.json",
         ".release-please-manifest.json",
     )
