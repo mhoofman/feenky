@@ -23,7 +23,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Run Python script tests
-        run: python3 -m unittest discover -s scripts/tests -v
+        run: make test
 
   validate:
     runs-on: ubuntu-latest
@@ -31,75 +31,31 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Validate YAML and JSON syntax
+      - name: Validate workflows, schemas, shell syntax, and run-agy extractor
+        run: make validate
+
+  lint:
+    runs-on: ubuntu-latest
+    env:
+      RUFF_VERSION: "0.17.8"
+      ACTIONLINT_VERSION: "1.7.12"
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install ruff and actionlint
         run: |
-          ruby -ryaml -e '
-            (Dir[".github/workflows/*.yml"] + [".github/dependabot.yml", "actions/run-agy/action.yml"]).sort.each do |f|
-              YAML.safe_load_file(f)
-              puts "OK YAML: #{f}"
-            end
-          '
-          python3 -m json.tool schemas/dependabot-review.schema.json > /dev/null
-          echo "OK JSON: schemas/dependabot-review.schema.json"
+          set -euo pipefail
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL "https://github.com/astral-sh/ruff/releases/download/${RUFF_VERSION}/ruff-x86_64-unknown-linux-gnu.tar.gz" \
+            | tar -xz --strip-components=1 -C "$HOME/.local/bin" "ruff-x86_64-unknown-linux-gnu/ruff"
+          curl -fsSL "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz" \
+            | tar -xz -C "$HOME/.local/bin" actionlint
+          chmod +x "$HOME/.local/bin/ruff" "$HOME/.local/bin/actionlint"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
-      - name: Validate bash syntax in workflow and action steps
-        run: |
-          ruby -ryaml -e '
-            Dir[".github/workflows/*.yml"].sort.each do |wf|
-              data = YAML.safe_load_file(wf)
-              (data["jobs"] || {}).each do |job_name, job|
-                (job["steps"] || []).each do |step|
-                  next unless step["run"]
-                  IO.popen(["bash", "-n"], "w") { |io| io.write(step["run"]) }
-                  abort("bash -n failed: #{wf} / #{job_name} / #{step["name"]}") unless $?.success?
-                  puts "OK bash -n: #{wf} / #{job_name} / #{step["name"]}"
-                end
-              end
-            end
-            action = YAML.safe_load_file("actions/run-agy/action.yml")
-            action.dig("runs", "steps").each do |step|
-              next unless step["run"]
-              IO.popen(["bash", "-n"], "w") { |io| io.write(step["run"]) }
-              abort("bash -n failed: actions/run-agy/action.yml / #{step["name"]}") unless $?.success?
-              puts "OK bash -n: actions/run-agy/action.yml / #{step["name"]}"
-            end
-          '
-
-      - name: Smoke-test run-agy structured JSON extractor
-        run: |
-          ruby -ryaml -rjson -rtmpdir -e '
-            action = YAML.safe_load_file("actions/run-agy/action.yml")
-            run_script = action.dig("runs", "steps", 1, "run")
-            block = run_script[/STRUCTURED="\$\(python3.*?\n\s*\)"/m]
-            abort("Extractor block not found") unless block
-
-            cases = {
-              "structured_output" => [
-                { "structured_output" => { "verdict" => "SAFE_TO_MERGE", "release_impact" => "none" } },
-                "{\"verdict\":\"SAFE_TO_MERGE\",\"release_impact\":\"none\"}"
-              ],
-              "raw_response" => [
-                { "response" => "{\"verdict\": \"NEEDS_HUMAN\", \"release_impact\": \"patch\"}" },
-                "{\"verdict\":\"NEEDS_HUMAN\",\"release_impact\":\"patch\"}"
-              ],
-              "fenced_response" => [
-                { "response" => "Here you go:\n```json\n{\"verdict\": \"SAFE_TO_MERGE\", \"release_impact\": \"patch\"}\n```\nDone." },
-                "{\"verdict\":\"SAFE_TO_MERGE\",\"release_impact\":\"patch\"}"
-              ]
-            }
-
-            Dir.mktmpdir do |dir|
-              cases.each do |name, (payload, expected)|
-                path = File.join(dir, "#{name}.json")
-                File.write(path, JSON.generate(payload))
-                script = "RESULT_FILE=#{path}\n#{block}\nprintf \"%s\" \"$STRUCTURED\"\n"
-                out = IO.popen(["bash", "-euo", "pipefail", "-c", script], &:read)
-                abort("bash failed for #{name}") unless $?.success?
-                abort("#{name}: got #{out.inspect}, expected #{expected.inspect}") unless out == expected
-                puts "OK extractor:#{name}"
-              end
-            end
-          '
+      - name: Run linters
+        run: make lint
 
   scan_secrets:
     runs-on: ubuntu-latest

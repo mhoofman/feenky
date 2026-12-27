@@ -91,7 +91,10 @@ You can also invoke the headless Antigravity CLI composite action directly:
 ## Development
 
 ```bash
-python3 -m unittest discover -s scripts/tests -v
+make ci        # Run full local CI (test, validate, lint)
+make test      # Python stdlib unit tests
+make validate  # Workflow/action YAML, JSON schemas, bash -n, extractor smoke test
+make lint      # ruff, shellcheck, and actionlint
 ```
 
 ## License

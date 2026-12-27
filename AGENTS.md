@@ -10,21 +10,18 @@ Feenky (`mhoofman/feenky`) is a reusable, stack-agnostic GitHub Actions automati
 
 Run relevant checks locally before pushing or opening a PR:
 
-- **Unit tests:** `python3 -m unittest discover -s scripts/tests -v`
-- **YAML syntax:**
-  `python3 -c 'import glob, yaml; [yaml.safe_load(open(f)) for f in glob.glob(".github/**/*.yml", recursive=True) + ["actions/run-agy/action.yml"]]'`
-- **JSON schema syntax:**
-  `python3 -m json.tool schemas/dependabot-review.schema.json > /dev/null`
-- **Devcontainer linters (available locally):**
-  - `ruff check scripts/`
-  - `shellcheck .devcontainer/post-create.sh`
-  - `actionlint` (note two known upstream `actionlint` false positives: `job.workflow_repository`/`job.workflow_sha` and `actions/create-github-app-token@v3` `client-id`)
+- **Full local CI:** `make ci` (runs `test`, `validate`, and `lint` via @Makefile)
+- **Unit tests:** `make test` (`python3 -m unittest discover -s scripts/tests -v`)
+- **Validation:** `make validate` (runs @scripts/validate_repo.py for workflow/action YAML, JSON schemas, `bash -n`, and the `run-agy` structured JSON extractor smoke test)
+- **Linting:** `make lint` (`ruff check scripts/` configured via @pyproject.toml, `shellcheck .devcontainer/post-create.sh`, and `actionlint` ignoring the known upstream `job.workflow_repository`/`job.workflow_sha` false positive)
+- **Formatting:** `make format` (`ruff format scripts/`)
 
 ## CI Security Controls
 
 - @.github/workflows/ci.yml runs:
-  - `test`: Python stdlib unit test suite (`scripts/tests/`).
-  - `validate`: YAML/JSON syntax checks, `bash -n` on workflow and action scripts, and the `run-agy` structured JSON extractor smoke test.
+  - `test`: Python stdlib unit test suite (`make test`).
+  - `validate`: YAML/JSON syntax checks, `bash -n` on workflow and action scripts, and the `run-agy` structured JSON extractor smoke test (`make validate`).
+  - `lint`: `ruff`, `shellcheck`, and `actionlint` (`make lint`).
   - `scan_secrets`: `gitleaks/gitleaks-action` on commit diffs (free on personal accounts; no `GITLEAKS_LICENSE` required).
   - `scan_iac`: `aquasecurity/trivy-action` (`scan-type: config`, `severity: CRITICAL,HIGH`) against Dockerfiles and config; inline `# trivy:ignore:<ID>` annotations are reserved for documented intentional exceptions.
 - **Action pinning:** Third-party GitHub Actions in `.github/workflows/*.yml` must be pinned to full 40-character commit SHAs with a trailing `# vX.Y.Z` comment. Self-references to `mhoofman/feenky/actions/run-agy@v1` remain on the major tag.
