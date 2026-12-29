@@ -229,7 +229,7 @@ runs:
               --settings "$SETTINGS_JSON"
               --model "$M"
               --effort "$EFFORT_FOR_M"
-              --output-format json
+              --output-format stream-json
               --print-timeout "$TIMEOUT"
             )
             if [[ "$ALLOW_EDITS" == "true" ]]; then
@@ -245,8 +245,76 @@ runs:
             : > "$STDERR_FILE"
 
             set +e
-            agy "${args[@]}" > "$RESULT_FILE" 2> "$STDERR_FILE"
-            EXIT_CODE=$?
+            agy "${args[@]}" 2> >(tee "$STDERR_FILE" >&2) | python3 -u -c '
+        import json
+        import sys
+        from pathlib import Path
+
+        result_path = Path(sys.argv[1])
+        active_steps = set()
+        wrote_result = False
+
+        for raw_line in sys.stdin:
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except json.JSONDecodeError:
+                print(f"[agy] {line[:240]}", flush=True)
+                continue
+
+            if not isinstance(msg, dict):
+                continue
+
+            event = msg.get("event")
+            if event == "init":
+                init = msg.get("init") if isinstance(msg.get("init"), dict) else {}
+                model = init.get("model") or "unknown"
+                perm = init.get("permission_mode") or "unknown"
+                print(f"[agy] init model={model} permission_mode={perm}", flush=True)
+            elif event == "step_update":
+                su = msg.get("step_update") if isinstance(msg.get("step_update"), dict) else {}
+                idx = su.get("step_index", "?")
+                step_type = su.get("step_type") or "unknown"
+                state = su.get("state") or "unknown"
+                tool = su.get("tool_name") or su.get("tool") or ""
+                if not tool and isinstance(su.get("tool_call"), dict):
+                    tool = str(su["tool_call"].get("name") or "")
+                tool_part = f" tool={tool}" if tool else ""
+
+                if state == "ACTIVE":
+                    if idx in active_steps:
+                        continue
+                    active_steps.add(idx)
+                    print(f"[agy] step #{idx} {step_type}{tool_part} ACTIVE", flush=True)
+                elif state == "DONE":
+                    parts = [f"[agy] step #{idx} {step_type}{tool_part} DONE"]
+                    dur = su.get("duration_seconds")
+                    if isinstance(dur, (int, float)):
+                        parts.append(f"({dur:.1f}s)")
+                    usage = su.get("usage") if isinstance(su.get("usage"), dict) else {}
+                    tokens = usage.get("total_tokens")
+                    if isinstance(tokens, int) and tokens > 0:
+                        parts.append(f"tokens={tokens}")
+                    print(" ".join(parts), flush=True)
+                else:
+                    print(f"[agy] step #{idx} {step_type}{tool_part} {state}", flush=True)
+            elif event == "result":
+                res = msg.get("result")
+                if isinstance(res, dict):
+                    result_path.write_text(json.dumps(res), encoding="utf-8")
+                    wrote_result = True
+                    status = res.get("status") or "unknown"
+                    turns = res.get("num_turns")
+                    dur = res.get("duration_seconds")
+                    dur_s = f"{dur:.1f}s" if isinstance(dur, (int, float)) else "unknown"
+                    print(f"[agy] result status={status} turns={turns} duration={dur_s}", flush=True)
+            elif "status" in msg and not wrote_result:
+                result_path.write_text(json.dumps(msg), encoding="utf-8")
+                wrote_result = True
+        ' "$RESULT_FILE"
+            EXIT_CODE="${PIPESTATUS[0]}"
             set -e
 
             RUN_STATUS="$(jq -r '.status // empty' "$RESULT_FILE" 2>/dev/null || true)"
