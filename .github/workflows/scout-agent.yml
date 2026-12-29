@@ -28,6 +28,16 @@ on:
         type: string
         required: false
         default: ""
+      gemini_effort:
+        description: "Reasoning effort for Scout audit: low, medium, or high (default: medium)"
+        type: string
+        required: false
+        default: ""
+      timeout:
+        description: "Per-model agy print timeout (default: 10m)"
+        type: string
+        required: false
+        default: ""
       policy_file:
         description: "Optional repo-relative markdown policy file injected into prompts"
         type: string
@@ -255,8 +265,8 @@ jobs:
           prompt-file: ${{ runner.temp }}/scout-prompt.txt
           model: ${{ inputs.gemini_model || vars.GEMINI_MODEL || 'gemini-4-hydrogen' }}
           fallback-models: gemini-4-hydrogen,gemini-3.8-flash
-          effort: high
-          timeout: 5m
+          effort: ${{ inputs.gemini_effort || 'medium' }}
+          timeout: ${{ inputs.timeout || '10m' }}
           allow-edits: "false"
           json-schema-file: ${{ runner.temp }}/feenky/schemas/scout-proposal.schema.json
           gemini-api-key: ${{ secrets.GEMINI_API_KEY }}
