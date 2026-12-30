@@ -41,7 +41,7 @@ jobs:
       contents: read
       issues: write
       id-token: write
-    uses: mhoofman/feenky/.github/workflows/scout-agent.yml@0737cff3f386dbce6f91c7c6dfed016aa7fc0102 # test/scout-live-stream
+    uses: mhoofman/feenky/.github/workflows/scout-agent.yml@e3e86e84ff23eed5ed5840e84074d260776b4d7b # test/scout-live-stream
     with:
       dry_run: ${{ inputs.dry_run || '' }}
       focus: ${{ inputs.focus || 'auto' }}
