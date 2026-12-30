@@ -228,10 +228,12 @@ runs:
               --disable-slash-commands
               --settings "$SETTINGS_JSON"
               --model "$M"
-              --effort "$EFFORT_FOR_M"
               --output-format stream-json
               --print-timeout "$TIMEOUT"
             )
+            if [[ -n "$EFFORT_FOR_M" ]]; then
+              args+=(--effort "$EFFORT_FOR_M")
+            fi
             if [[ "$ALLOW_EDITS" == "true" ]]; then
               args+=(--dangerously-skip-permissions)
             fi
@@ -240,7 +242,7 @@ runs:
             fi
             args+=(-p "$PROMPT_TEXT")
 
-            echo "Invoking agy with model=$M effort=$EFFORT_FOR_M allow_edits=$ALLOW_EDITS (attempt $attempt)"
+            echo "Invoking agy with model=$M effort=${EFFORT_FOR_M:-default} allow_edits=$ALLOW_EDITS (attempt $attempt)"
             : > "$RESULT_FILE"
             : > "$STDERR_FILE"
 
@@ -381,6 +383,12 @@ runs:
             if [[ "$LAST_ERROR" == *'has no "xhigh" effort'* && "$EFFORT_FOR_M" == "xhigh" && "$attempt" -eq 1 ]]; then
               echo "::warning::Model $M does not support xhigh effort; retrying with high"
               EFFORT_FOR_M="high"
+              continue
+            fi
+
+            if [[ "$LAST_ERROR" == *'--effort is not supported for model'* && -n "$EFFORT_FOR_M" && "$attempt" -eq 1 ]]; then
+              echo "::warning::Model $M does not support --effort; retrying without --effort"
+              EFFORT_FOR_M=""
               continue
             fi
 
