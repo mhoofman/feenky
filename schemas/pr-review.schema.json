@@ -1,0 +1,90 @@
+{
+  "type": "object",
+  "properties": {
+    "verdict": {
+      "type": "string",
+      "enum": ["APPROVE_ADVISORY", "COMMENT", "REQUEST_CHANGES_ADVISORY"]
+    },
+    "risk_level": {
+      "type": "string",
+      "enum": ["low", "medium", "high"]
+    },
+    "summary": {
+      "type": "string"
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "severity": {
+            "type": "string",
+            "enum": ["blocker", "warning", "suggestion"]
+          },
+          "category": {
+            "type": "string",
+            "enum": [
+              "correctness",
+              "security",
+              "tests",
+              "migrations_infra",
+              "policy",
+              "labels_release"
+            ]
+          },
+          "path": {
+            "type": "string"
+          },
+          "line": {
+            "type": "integer"
+          },
+          "title": {
+            "type": "string"
+          },
+          "details": {
+            "type": "string"
+          }
+        },
+        "required": ["severity", "category", "path", "line", "title", "details"],
+        "additionalProperties": false
+      }
+    },
+    "codeowners_touched": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "label_check": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": ["ok", "mismatch", "not_applicable"]
+        },
+        "notes": {
+          "type": "string"
+        }
+      },
+      "required": ["status", "notes"],
+      "additionalProperties": false
+    },
+    "test_coverage_notes": {
+      "type": "string"
+    },
+    "suppressed_nitpicks_count": {
+      "type": "integer"
+    }
+  },
+  "required": [
+    "verdict",
+    "risk_level",
+    "summary",
+    "findings",
+    "codeowners_touched",
+    "label_check",
+    "test_coverage_notes",
+    "suppressed_nitpicks_count"
+  ],
+  "additionalProperties": false
+}

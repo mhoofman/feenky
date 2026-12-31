@@ -1,0 +1,353 @@
+name: PR Review Agent
+
+on:
+  workflow_call:
+    inputs:
+      pr_number:
+        description: "Open PR number to review (required when caller uses workflow_dispatch)"
+        type: string
+        required: false
+        default: ""
+      dry_run:
+        description: "Override PR_REVIEW_DRY_RUN repo variable ('true' or 'false'; blank uses repo var or 'true')"
+        type: string
+        required: false
+        default: ""
+      allowed_actors:
+        description: "Comma-separated GitHub logins authorized to dispatch PR reviews (blank uses repository owner)"
+        type: string
+        required: false
+        default: ""
+      min_severity:
+        description: "Minimum finding severity to display ('blocker', 'warning', or 'suggestion')"
+        type: string
+        required: false
+        default: "suggestion"
+      include_dependabot:
+        description: "Whether to review Dependabot PRs ('true' or 'false'; default: 'false')"
+        type: string
+        required: false
+        default: "false"
+      include_drafts:
+        description: "Whether to review draft PRs ('true' or 'false'; default: 'false')"
+        type: string
+        required: false
+        default: "false"
+      gemini_model:
+        description: "Override GEMINI_MODEL repo variable (blank uses repo var or 'gemini-4-hydrogen')"
+        type: string
+        required: false
+        default: ""
+      gemini_effort:
+        description: "Reasoning effort for agy (low, medium, high; default: medium)"
+        type: string
+        required: false
+        default: "medium"
+      timeout:
+        description: "Per-model agy print timeout (default: 10m)"
+        type: string
+        required: false
+        default: "10m"
+      policy_file:
+        description: "Optional repo-relative markdown policy file injected into prompts"
+        type: string
+        required: false
+        default: ""
+      app_client_id:
+        description: "Optional GitHub App client ID (overrides APP_CLIENT_ID var)"
+        type: string
+        required: false
+        default: ""
+    secrets:
+      GEMINI_API_KEY:
+        description: "Google AI Studio GEMINI_API_KEY for headless agy"
+        required: true
+      APP_PRIVATE_KEY:
+        description: "Optional GitHub App private key for bot-authored review comments"
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  feenky-pr-review:
+    name: Feenky PR Review
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    concurrency:
+      group: feenky-pr-review-${{ github.event.pull_request.number || inputs.pr_number || github.ref }}
+      cancel-in-progress: true
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (
+        github.event_name == 'pull_request' &&
+        github.event.pull_request.head.repo.full_name == github.repository
+      )
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+
+    steps:
+      - name: Fetch Feenky scripts and schemas
+        env:
+          WORKFLOW_REPO: ${{ job.workflow_repository }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          FEENKY_DIR="${RUNNER_TEMP}/feenky"
+          rm -rf "$FEENKY_DIR"
+          git init -q "$FEENKY_DIR"
+          git -C "$FEENKY_DIR" fetch -q --depth 1 "https://github.com/${WORKFLOW_REPO}.git" "$WORKFLOW_SHA"
+          git -C "$FEENKY_DIR" checkout -q FETCH_HEAD
+          echo "FEENKY_DIR=${FEENKY_DIR}" >> "$GITHUB_ENV"
+
+      - name: Checkout trusted default branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 1
+
+      - name: Mint GitHub App token (optional)
+        id: app_token
+        if: (inputs.app_client_id || vars.APP_CLIENT_ID) != ''
+        continue-on-error: true
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ inputs.app_client_id || vars.APP_CLIENT_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          permission-contents: read
+          permission-issues: write
+          permission-pull-requests: write
+
+      - name: Preflight and check PR eligibility
+        id: preflight
+        env:
+          GH_TOKEN: ${{ steps.app_token.outputs.token || github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          REPO_VISIBILITY: ${{ github.event.repository.visibility || '' }}
+          ACTOR: ${{ github.actor }}
+          ACTOR_TYPE: ${{ github.event.sender.type || '' }}
+          EVENT_PR_NUMBER: ${{ github.event.pull_request.number || '' }}
+          INPUT_PR_NUMBER: ${{ inputs.pr_number }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          INPUT_ALLOWED_ACTORS: ${{ inputs.allowed_actors }}
+          INPUT_MIN_SEVERITY: ${{ inputs.min_severity }}
+          INPUT_INCLUDE_DEPENDABOT: ${{ inputs.include_dependabot }}
+          INPUT_INCLUDE_DRAFTS: ${{ inputs.include_drafts }}
+          INPUT_POLICY_FILE: ${{ inputs.policy_file }}
+          VAR_DRY_RUN: ${{ vars.PR_REVIEW_DRY_RUN || 'true' }}
+          VAR_ALLOWED_ACTORS: ${{ vars.FEENKY_ALLOWED_ACTORS || '' }}
+        run: |
+          set -euo pipefail
+
+          DRY_RUN="${INPUT_DRY_RUN:-$VAR_DRY_RUN}"
+          [[ -z "$DRY_RUN" ]] && DRY_RUN="true"
+
+          ALLOWED_ACTORS="${INPUT_ALLOWED_ACTORS:-$VAR_ALLOWED_ACTORS}"
+
+          MIN_SEVERITY="${INPUT_MIN_SEVERITY:-suggestion}"
+          [[ -z "$MIN_SEVERITY" ]] && MIN_SEVERITY="suggestion"
+
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            ACTOR_ARGS=(--repo-owner "$REPO_OWNER")
+            if [[ -n "$ALLOWED_ACTORS" ]]; then
+              ACTOR_ARGS+=(--allowed-actor "$ALLOWED_ACTORS")
+            fi
+            python3 "$FEENKY_DIR/scripts/actor_gate.py" \
+              --actor "$ACTOR" \
+              --actor-type "$ACTOR_TYPE" \
+              --repo-visibility "$REPO_VISIBILITY" \
+              "${ACTOR_ARGS[@]}" \
+              --output-json "${RUNNER_TEMP}/actor-gate.json"
+            cat "${RUNNER_TEMP}/actor-gate.json"
+            ACTOR_ALLOWED=$(jq -r '.allowed' "${RUNNER_TEMP}/actor-gate.json")
+            if [[ "$ACTOR_ALLOWED" != "true" ]]; then
+              ACTOR_REASONS=$(jq -r '.reasons | join("; ")' "${RUNNER_TEMP}/actor-gate.json")
+              echo "::error::Unauthorized actor: ${ACTOR_REASONS}"
+              exit 1
+            fi
+            if [[ -z "$INPUT_PR_NUMBER" ]]; then
+              echo "::error::pr_number input is required for workflow_dispatch"
+              exit 1
+            fi
+            PR_NUMBER="$INPUT_PR_NUMBER"
+          else
+            PR_NUMBER="$EVENT_PR_NUMBER"
+            if [[ -z "$PR_NUMBER" ]]; then
+              echo "eligible=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+
+          gh api "repos/${REPO}/pulls/${PR_NUMBER}" > "${RUNNER_TEMP}/pr.json"
+          gh api --paginate "repos/${REPO}/issues/${PR_NUMBER}/comments?per_page=100" \
+            --jq '.' | jq -s 'add // []' > "${RUNNER_TEMP}/pr-comments.json"
+
+          ELIG_ARGS=(
+            check-eligibility
+            --pr-json "${RUNNER_TEMP}/pr.json"
+            --comments-json "${RUNNER_TEMP}/pr-comments.json"
+            --repo "$REPO"
+            --output-json "${RUNNER_TEMP}/eligibility.json"
+          )
+          if [[ "$INPUT_INCLUDE_DEPENDABOT" == "true" ]]; then
+            ELIG_ARGS+=(--include-dependabot)
+          fi
+          if [[ "$INPUT_INCLUDE_DRAFTS" == "true" ]]; then
+            ELIG_ARGS+=(--include-drafts)
+          fi
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            ELIG_ARGS+=(--force)
+          fi
+
+          python3 "$FEENKY_DIR/scripts/pr_review.py" "${ELIG_ARGS[@]}"
+          cat "${RUNNER_TEMP}/eligibility.json"
+
+          ELIGIBLE=$(jq -r '.eligible' "${RUNNER_TEMP}/eligibility.json")
+          BASE_REF=$(jq -r '.base_ref // ""' "${RUNNER_TEMP}/eligibility.json")
+          HEAD_REF=$(jq -r '.head_ref // ""' "${RUNNER_TEMP}/eligibility.json")
+          HEAD_SHA=$(jq -r '.head_sha // ""' "${RUNNER_TEMP}/eligibility.json")
+          EXISTING_COMMENT_ID=$(jq -r '.existing_comment_id // ""' "${RUNNER_TEMP}/eligibility.json")
+          REASONS=$(jq -r '.reasons | join("; ")' "${RUNNER_TEMP}/eligibility.json")
+
+          if [[ "$ELIGIBLE" != "true" ]]; then
+            echo "Skipping PR review: ${REASONS}"
+            {
+              echo "### Feenky PR Review skipped"
+              echo ""
+              echo "$REASONS"
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "eligible=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          {
+            echo "eligible=true"
+            echo "pr_number=${PR_NUMBER}"
+            echo "base_ref=${BASE_REF}"
+            echo "head_ref=${HEAD_REF}"
+            echo "head_sha=${HEAD_SHA}"
+            echo "existing_comment_id=${EXISTING_COMMENT_ID}"
+            echo "dry_run=${DRY_RUN}"
+            echo "min_severity=${MIN_SEVERITY}"
+            echo "policy_file=${INPUT_POLICY_FILE}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Checkout PR branch
+        if: steps.preflight.outputs.eligible == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.preflight.outputs.head_sha }}
+          path: pr
+          fetch-depth: 0
+
+      - name: Build read-only review prompt
+        if: steps.preflight.outputs.eligible == 'true'
+        working-directory: pr
+        env:
+          REPO: ${{ github.repository }}
+          BASE_REF: ${{ steps.preflight.outputs.base_ref }}
+          POLICY_FILE: ${{ steps.preflight.outputs.policy_file }}
+        run: |
+          set -euo pipefail
+          git fetch origin "refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
+          git diff --name-only "origin/${BASE_REF}...HEAD" > "${RUNNER_TEMP}/changed-files.txt"
+          git diff --stat "origin/${BASE_REF}...HEAD" > "${RUNNER_TEMP}/diff-stat.txt"
+          git diff "origin/${BASE_REF}...HEAD" > "${RUNNER_TEMP}/pr-diff.txt"
+
+          POLICY_ARGS=()
+          if [[ -n "$POLICY_FILE" ]]; then
+            POLICY_ARGS+=(--policy-file "$POLICY_FILE")
+          fi
+
+          # Always load trusted docs (AGENTS.md, SECURITY.md, CODEOWNERS) from default-branch checkout.
+          python3 "$FEENKY_DIR/scripts/pr_review.py" build-prompt \
+            --repo "$REPO" \
+            --repo-root "$GITHUB_WORKSPACE" \
+            --pr-json "${RUNNER_TEMP}/pr.json" \
+            --changed-files-file "${RUNNER_TEMP}/changed-files.txt" \
+            --diff-stat-file "${RUNNER_TEMP}/diff-stat.txt" \
+            --diff-file "${RUNNER_TEMP}/pr-diff.txt" \
+            "${POLICY_ARGS[@]}" \
+            --output-file "${RUNNER_TEMP}/pr-review-prompt.txt"
+
+      - name: Run read-only agy PR review
+        id: agy_review
+        if: steps.preflight.outputs.eligible == 'true'
+        uses: mhoofman/feenky/actions/run-agy@v1
+        with:
+          prompt-file: ${{ runner.temp }}/pr-review-prompt.txt
+          model: ${{ inputs.gemini_model || vars.GEMINI_MODEL || 'gemini-4-hydrogen' }}
+          fallback-models: gemini-4-hydrogen,gemini-3.8-flash
+          effort: ${{ inputs.gemini_effort || 'medium' }}
+          timeout: ${{ inputs.timeout || '10m' }}
+          allow-edits: "false"
+          working-directory: pr
+          json-schema-file: ${{ runner.temp }}/feenky/schemas/pr-review.schema.json
+          gemini-api-key: ${{ secrets.GEMINI_API_KEY }}
+          output-file: ${{ runner.temp }}/agy-pr-review.json
+
+      - name: Validate and publish advisory PR review
+        if: steps.preflight.outputs.eligible == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app_token.outputs.token || github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ steps.preflight.outputs.pr_number }}
+          HEAD_SHA: ${{ steps.preflight.outputs.head_sha }}
+          EXISTING_COMMENT_ID: ${{ steps.preflight.outputs.existing_comment_id }}
+          DRY_RUN: ${{ steps.preflight.outputs.dry_run }}
+          MIN_SEVERITY: ${{ steps.preflight.outputs.min_severity }}
+          AGY_MODEL: ${{ steps.agy_review.outputs.model-used }}
+          STRUCTURED_JSON: ${{ steps.agy_review.outputs.structured-output }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$STRUCTURED_JSON" > "${RUNNER_TEMP}/pr-review-structured.json"
+
+          python3 "$FEENKY_DIR/scripts/pr_review.py" validate-and-render \
+            --structured-json "${RUNNER_TEMP}/pr-review-structured.json" \
+            --head-sha "$HEAD_SHA" \
+            --comments-json "${RUNNER_TEMP}/pr-comments.json" \
+            --changed-files-file "${RUNNER_TEMP}/changed-files.txt" \
+            --repo-root "$GITHUB_WORKSPACE" \
+            --model-used "$AGY_MODEL" \
+            --min-severity "$MIN_SEVERITY" \
+            --run-url "$RUN_URL" \
+            --dry-run "$DRY_RUN" \
+            --output-file "${RUNNER_TEMP}/pr-review-comment.md" \
+            --output-json "${RUNNER_TEMP}/pr-review-validation.json"
+
+          cat "${RUNNER_TEMP}/pr-review-validation.json"
+          VALID=$(jq -r '.valid' "${RUNNER_TEMP}/pr-review-validation.json")
+          if [[ "$VALID" != "true" ]]; then
+            ERRORS=$(jq -r '.errors | join("; ")' "${RUNNER_TEMP}/pr-review-validation.json")
+            echo "::error::Invalid PR review structured output: ${ERRORS}"
+            exit 1
+          fi
+
+          cat "${RUNNER_TEMP}/pr-review-comment.md" >> "$GITHUB_STEP_SUMMARY"
+
+          if [[ "$DRY_RUN" == "true" ]]; then
+            echo "PR_REVIEW_DRY_RUN=true; rendered review to step summary without posting comment."
+            exit 0
+          fi
+
+          COMMENT_ID="$EXISTING_COMMENT_ID"
+          if [[ -z "$COMMENT_ID" ]]; then
+            COMMENT_ID=$(jq -r '.existing_comment_id // ""' "${RUNNER_TEMP}/pr-review-validation.json")
+          fi
+
+          if [[ -n "$COMMENT_ID" && "$COMMENT_ID" =~ ^[0-9]+$ ]]; then
+            gh api -X PATCH "repos/${REPO}/issues/comments/${COMMENT_ID}" \
+              -F "body=@${RUNNER_TEMP}/pr-review-comment.md" >/dev/null
+            echo "Updated sticky PR review comment #${COMMENT_ID} on PR #${PR_NUMBER}."
+          else
+            gh pr comment "$PR_NUMBER" -R "$REPO" --body-file "${RUNNER_TEMP}/pr-review-comment.md"
+            echo "Posted new PR review comment on PR #${PR_NUMBER}."
+          fi

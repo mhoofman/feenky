@@ -22,9 +22,9 @@ __all__ = [
     "write_github_output",
 ]
 
-SUPPORTED_COMMANDS = ("plan", "implement", "fix-ci")
+SUPPORTED_COMMANDS = ("plan", "implement", "fix-ci", "review")
 _ISSUE_ONLY_COMMANDS = frozenset({"plan", "implement"})
-_PR_ONLY_COMMANDS = frozenset({"fix-ci"})
+_PR_ONLY_COMMANDS = frozenset({"fix-ci", "review"})
 _FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
 _MAX_ARGS_LEN = 1000
 

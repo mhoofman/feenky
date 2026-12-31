@@ -1,0 +1,56 @@
+name: Feenky CI Autofix
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "Open PR number carrying feenky:autofix label"
+        type: string
+        required: true
+      dry_run:
+        description: "Override CI_AUTOFIX_DRY_RUN / AGENT_DRY_RUN repo var ('true' or 'false')"
+        type: string
+        required: false
+        default: ""
+      max_remediation_attempts:
+        description: "Override max autofix attempts"
+        type: string
+        required: false
+        default: ""
+      gemini_model:
+        description: "Optional Gemini model override"
+        type: string
+        required: false
+        default: ""
+      gemini_effort:
+        description: "Optional effort override (low, medium, high, xhigh)"
+        type: choice
+        options: ["low", "medium", "high", "xhigh"]
+        default: "high"
+
+permissions:
+  contents: read
+
+jobs:
+  ci_autofix:
+    name: Feenky CI Autofix
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+      issues: read
+      pull-requests: read
+      id-token: write
+    uses: ./.github/workflows/ci-autofix-agent.yml
+    with:
+      pr_number: ${{ inputs.pr_number || '' }}
+      dry_run: ${{ inputs.dry_run || '' }}
+      max_remediation_attempts: ${{ inputs.max_remediation_attempts || '' }}
+      gemini_model: ${{ inputs.gemini_model || '' }}
+      gemini_effort: ${{ inputs.gemini_effort || 'high' }}
+    secrets:
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}

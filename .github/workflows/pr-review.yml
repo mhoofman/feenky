@@ -1,0 +1,52 @@
+name: Feenky PR Review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "Open PR number to review"
+        type: string
+        required: true
+      dry_run:
+        description: "Override PR_REVIEW_DRY_RUN repo variable ('true' or 'false'; blank uses repo var or 'true')"
+        type: string
+        required: false
+        default: ""
+      min_severity:
+        description: "Minimum finding severity to display"
+        type: choice
+        options: ["suggestion", "warning", "blocker"]
+        default: "suggestion"
+      gemini_model:
+        description: "Optional Gemini model override"
+        type: string
+        required: false
+        default: ""
+      gemini_effort:
+        description: "Optional effort override (low, medium, high)"
+        type: choice
+        options: ["low", "medium", "high"]
+        default: "medium"
+
+permissions:
+  contents: read
+
+jobs:
+  pr_review:
+    name: Feenky PR Review
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    uses: ./.github/workflows/pr-review-agent.yml
+    with:
+      pr_number: ${{ inputs.pr_number || '' }}
+      dry_run: ${{ inputs.dry_run || '' }}
+      min_severity: ${{ inputs.min_severity || 'suggestion' }}
+      gemini_model: ${{ inputs.gemini_model || '' }}
+      gemini_effort: ${{ inputs.gemini_effort || 'medium' }}
+    secrets:
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}

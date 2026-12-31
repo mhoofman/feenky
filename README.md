@@ -34,6 +34,9 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the full charter, hat model, autonomy
   - `BUILDER_MAX_OPEN_PRS` — `"1"` (default) WIP cap for open non-Dependabot Feenky PRs.
   - `BUILDER_MAX_FOLLOWUP_ATTEMPTS` — `"2"` (default) bounded retry cap for Builder/ChatOps follow-ups.
   - `CHATOPS_DRY_RUN` — optional override for `@feenky` ChatOps (falls back to `BUILDER_DRY_RUN`, then `"true"`).
+  - `PR_REVIEW_DRY_RUN` — `"true"` (default) or `"false"` for the Tier 0 PR Reviewer hat.
+  - `CI_AUTOFIX_DRY_RUN` — optional override for opt-in CI Autofix (falls back to `AGENT_DRY_RUN`, then `"true"`).
+  - `CI_AUTOFIX_MAX_ATTEMPTS` — optional override for opt-in CI Autofix retry cap (falls back to `MAX_REMEDIATION_ATTEMPTS`, then `"1"`).
   - `FEENKY_ALLOWED_ACTORS` — optional comma-separated GitHub logins authorized to trigger/approve Builder and `@feenky` ChatOps runs (defaults to repository owner).
   - `AUTO_MERGE_SEMVER` — `"patch"`, `"minor"` (default), or `"llm"`.
   - `MAX_REMEDIATION_ATTEMPTS` — `"1"` (default).
@@ -185,7 +188,7 @@ jobs:
 
 ### 5. `@feenky` ChatOps Dispatcher
 
-Create `.github/workflows/chatops.yml` in a target repository to handle authorized `@feenky plan` (Tier 0 read-only), `@feenky implement` (Tier 1 issue → PR), and `@feenky fix-ci` (Tier 1 bounded PR CI fix) comments:
+Create `.github/workflows/chatops.yml` in a target repository to handle authorized `@feenky plan` (Tier 0 read-only), `@feenky implement` (Tier 1 issue → PR), `@feenky fix-ci` (Tier 1 bounded PR CI fix), and `@feenky review` (Tier 0 read-only PR review) comments:
 
 ```yaml
 name: Feenky ChatOps
@@ -212,7 +215,89 @@ jobs:
       APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
 ```
 
-### 6. Standalone `run-agy` Action
+### 6. PR Reviewer Hat (Tier 0 Read-Only Advisory Reviews)
+
+Create `.github/workflows/pr-review.yml` in a target repository to post concise, sticky advisory reviews on PRs (suppressed nitpicks, CODEOWNERS & risk signals, test coverage, and `semver:*` / `changelog:*` label checks):
+
+```yaml
+name: Feenky PR Review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        type: string
+        required: true
+      dry_run:
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  pr_review:
+    name: Feenky PR Review
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    uses: mhoofman/feenky/.github/workflows/pr-review-agent.yml@v1
+    with:
+      pr_number: ${{ inputs.pr_number || '' }}
+      dry_run: ${{ inputs.dry_run || '' }}
+    secrets:
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+```
+
+### 7. Opt-in CI Autofix Hat (Tier 1, `feenky:autofix`)
+
+Create `.github/workflows/ci-autofix.yml` in a target repository to run bounded, control-plane-protected CI fixes on non-Dependabot PRs that carry an authorized `feenky:autofix` label:
+
+```yaml
+name: Feenky CI Autofix
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        type: string
+        required: true
+      dry_run:
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  ci_autofix:
+    name: Feenky CI Autofix
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+      issues: read
+      pull-requests: read
+      id-token: write
+    uses: mhoofman/feenky/.github/workflows/ci-autofix-agent.yml@v1
+    with:
+      pr_number: ${{ inputs.pr_number || '' }}
+      dry_run: ${{ inputs.dry_run || '' }}
+    secrets:
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+```
+
+### 8. Standalone `run-agy` Action
 
 You can also invoke the headless Antigravity CLI composite action directly:
 
