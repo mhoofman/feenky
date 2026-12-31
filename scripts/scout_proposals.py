@@ -30,6 +30,7 @@ DEFAULT_REPO_DOCS = ("AGENTS.md", "ROADMAP.md", "SECURITY.md", "CHANGELOG.md", "
 
 _LARGE_DOC_LIMIT = 12_000
 _SMALL_DOC_LIMIT = 6_000
+_FILE_TREE_LIMIT = 4_000
 _GIT_LOG_LIMIT = 4_000
 _COMMENT_LIMIT = 400
 _MAX_OPEN_ISSUES = 40
@@ -92,6 +93,7 @@ def build_prompt(
     repo_root: str | Path,
     focus: str = "auto",
     max_proposals: int = 2,
+    file_tree: str = "",
     git_log: str = "",
     open_issues: list[dict[str, Any]] | None = None,
     closed_proposals: list[dict[str, Any]] | None = None,
@@ -109,6 +111,7 @@ def build_prompt(
         "",
         "Operating constraints:",
         "- Read-only mode: you have `read_file` access to inspect the repository, NO write/command/URL/web-search tools.",
+        "- Read budget: start from the injected documents and file list below, call `read_file` on at most 6-8 relevant files, and then return the final structured JSON immediately.",
         "- Ground every proposal strictly in concrete files, workflows, or docs you inspected in this repository.",
         f"- Focus mode: `{focus_norm}`.",
         f"- Propose at most {cap} high-signal, tightly scoped improvement(s). Return an empty `proposals` array with `skipped_reasons` if nothing genuinely valuable is worth proposing right now.",
@@ -133,6 +136,9 @@ def build_prompt(
         content = doc_path.read_text(encoding="utf-8", errors="replace")[:limit].strip()
         if content:
             lines.extend([f"## Trusted Repository Document: {rel}", content, ""])
+
+    if file_tree.strip():
+        lines.extend(["## Repository File List", file_tree.strip()[:_FILE_TREE_LIMIT], ""])
 
     if git_log.strip():
         lines.extend(["## Recent Commit History (UNTRUSTED)", git_log.strip()[:_GIT_LOG_LIMIT], ""])
@@ -286,6 +292,7 @@ def main(argv: list[str] | None = None) -> int:
     p_prompt.add_argument("--repo-root", required=True)
     p_prompt.add_argument("--focus", default="auto")
     p_prompt.add_argument("--max-proposals", type=int, default=2)
+    p_prompt.add_argument("--file-tree-file")
     p_prompt.add_argument("--git-log-file")
     p_prompt.add_argument("--open-issues-json")
     p_prompt.add_argument("--closed-proposals-json")
@@ -303,6 +310,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.command == "build-prompt":
+        file_tree = ""
+        if args.file_tree_file and Path(args.file_tree_file).exists():
+            file_tree = Path(args.file_tree_file).read_text(encoding="utf-8", errors="replace")
         git_log = ""
         if args.git_log_file and Path(args.git_log_file).exists():
             git_log = Path(args.git_log_file).read_text(encoding="utf-8", errors="replace")
@@ -311,6 +321,7 @@ def main(argv: list[str] | None = None) -> int:
             repo_root=args.repo_root,
             focus=args.focus,
             max_proposals=args.max_proposals,
+            file_tree=file_tree,
             git_log=git_log,
             open_issues=_read_json(args.open_issues_json, []),
             closed_proposals=_read_json(args.closed_proposals_json, []),

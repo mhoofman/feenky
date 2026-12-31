@@ -25,7 +25,7 @@ on:
         description: "Optional model override"
         type: string
         required: false
-        default: "gemini-helium"
+        default: "gemini-4-hydrogen"
       gemini_effort:
         description: "Optional effort override (low, medium, high)"
         type: choice
@@ -41,7 +41,7 @@ jobs:
       contents: read
       issues: write
       id-token: write
-    uses: mhoofman/feenky/.github/workflows/scout-agent.yml@e3e86e84ff23eed5ed5840e84074d260776b4d7b # test/scout-live-stream
+    uses: mhoofman/feenky/.github/workflows/scout-agent.yml@v1
     with:
       dry_run: ${{ inputs.dry_run || '' }}
       focus: ${{ inputs.focus || 'auto' }}

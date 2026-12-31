@@ -39,6 +39,7 @@ class TestScoutProposals(unittest.TestCase):
                 repo_root=root,
                 focus="process",
                 max_proposals=2,
+                file_tree="AGENTS.md\nROADMAP.md\nscripts/scout_proposals.py",
                 git_log="abc1234 feat: initial commit",
                 open_issues=[
                     {"number": 10, "title": "Add actor gate", "labels": [{"name": "enhancement"}]},
@@ -61,6 +62,9 @@ class TestScoutProposals(unittest.TestCase):
             )
             self.assertIn("Keep Python stdlib-only.", prompt)
             self.assertIn("No GraphQL.", prompt)
+            self.assertIn("Read budget:", prompt)
+            self.assertIn("## Repository File List", prompt)
+            self.assertIn("scripts/scout_proposals.py", prompt)
             self.assertIn("Focus mode: `process`.", prompt)
             self.assertIn("#10 [enhancement] Add actor gate", prompt)
             self.assertNotIn("PR should be excluded", prompt)
@@ -147,6 +151,8 @@ class TestScoutProposals(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
             (tmp / "README.md").write_text("# Demo", encoding="utf-8")
+            file_tree = tmp / "files.txt"
+            file_tree.write_text("README.md\nMakefile\n", encoding="utf-8")
             git_log = tmp / "git.log"
             git_log.write_text("1234567 chore: setup\n", encoding="utf-8")
             open_issues = tmp / "open.json"
@@ -166,6 +172,8 @@ class TestScoutProposals(unittest.TestCase):
                     "feature",
                     "--max-proposals",
                     "2",
+                    "--file-tree-file",
+                    str(file_tree),
                     "--git-log-file",
                     str(git_log),
                     "--open-issues-json",
@@ -177,7 +185,10 @@ class TestScoutProposals(unittest.TestCase):
                 ]
             )
             self.assertEqual(rc1, 0)
-            self.assertIn("# Demo", prompt_out.read_text(encoding="utf-8"))
+            prompt_text = prompt_out.read_text(encoding="utf-8")
+            self.assertIn("# Demo", prompt_text)
+            self.assertIn("## Repository File List", prompt_text)
+            self.assertIn("Makefile", prompt_text)
 
             structured = tmp / "structured.json"
             structured.write_text(

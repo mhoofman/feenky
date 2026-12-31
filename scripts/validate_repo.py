@@ -117,10 +117,110 @@ def smoke_test_run_agy_extractor() -> None:
             print(f"OK extractor:{name}")
 
 
+def smoke_test_run_agy_stream_parser() -> None:
+    action_path = REPO_ROOT / "actions/run-agy/action.yml"
+    with action_path.open("r", encoding="utf-8") as fh:
+        action = yaml.safe_load(fh)
+
+    run_script = action["runs"]["steps"][1]["run"]
+    match = re.search(
+        r"agy \"\$\{args\[@\]\}\".*?python3 -u -c '\n(.*?)\n'\s+\"\$RESULT_FILE\"",
+        run_script,
+        re.DOTALL,
+    )
+    if not match:
+        sys.exit("stream-json parser block not found in actions/run-agy/action.yml")
+    parser_code = match.group(1)
+
+    events = [
+        {
+            "event": "init",
+            "init": {"model": "gemini-4-hydrogen", "permission_mode": "request-review"},
+        },
+        {
+            "event": "step_update",
+            "step_update": {
+                "step_index": 1,
+                "step_type": "tool",
+                "state": "ACTIVE",
+                "tool_name": "read_file",
+            },
+        },
+        {
+            "event": "step_update",
+            "step_update": {
+                "step_index": 1,
+                "step_type": "tool",
+                "state": "ACTIVE",
+                "tool_name": "read_file",
+            },
+        },
+        {
+            "event": "step_update",
+            "step_update": {
+                "step_index": 1,
+                "step_type": "tool",
+                "state": "DONE",
+                "tool_name": "read_file",
+                "duration_seconds": 0.4,
+                "usage": {"total_tokens": 123},
+            },
+        },
+        {
+            "event": "result",
+            "result": {"status": "SUCCESS", "num_turns": 1, "duration_seconds": 2.5},
+        },
+    ]
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        result_path = Path(tmpdir) / "stream-result.json"
+        ndjson = "\n".join(json.dumps(e) for e in events) + "\nnot-json-line\n"
+        res = subprocess.run(
+            ["python3", "-u", "-c", parser_code, str(result_path)],
+            input=ndjson,
+            text=True,
+            capture_output=True,
+        )
+        if res.returncode != 0:
+            sys.exit(f"stream-json parser failed: {res.stderr}")
+        if not result_path.is_file():
+            sys.exit("stream-json parser did not write RESULT_FILE")
+        saved = json.loads(result_path.read_text(encoding="utf-8"))
+        if saved.get("status") != "SUCCESS" or saved.get("num_turns") != 1:
+            sys.exit(f"stream-json parser wrote unexpected result: {saved!r}")
+        if res.stdout.count("[agy] step #1 tool tool=read_file ACTIVE") != 1:
+            sys.exit(f"stream-json parser did not deduplicate ACTIVE step:\n{res.stdout}")
+        for expected in (
+            "[agy] init model=gemini-4-hydrogen permission_mode=request-review",
+            "[agy] step #1 tool tool=read_file DONE (0.4s) tokens=123",
+            "[agy] result status=SUCCESS turns=1 duration=2.5s",
+            "[agy] not-json-line",
+        ):
+            if expected not in res.stdout:
+                sys.exit(f"stream-json parser missing {expected!r} in:\n{res.stdout}")
+        print("OK stream_parser:events")
+
+        fallback_path = Path(tmpdir) / "fallback-result.json"
+        fallback_in = json.dumps({"status": "ERROR", "error": "boom"}) + "\n"
+        res_fb = subprocess.run(
+            ["python3", "-u", "-c", parser_code, str(fallback_path)],
+            input=fallback_in,
+            text=True,
+            capture_output=True,
+        )
+        if res_fb.returncode != 0:
+            sys.exit(f"stream-json parser fallback failed: {res_fb.stderr}")
+        saved_fb = json.loads(fallback_path.read_text(encoding="utf-8"))
+        if saved_fb.get("status") != "ERROR" or saved_fb.get("error") != "boom":
+            sys.exit(f"stream-json parser fallback wrote unexpected result: {saved_fb!r}")
+        print("OK stream_parser:fallback")
+
+
 def main() -> int:
     validate_yaml_and_bash()
     validate_json_schemas()
     smoke_test_run_agy_extractor()
+    smoke_test_run_agy_stream_parser()
     return 0
 
 

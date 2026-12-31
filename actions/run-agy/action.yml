@@ -223,9 +223,11 @@ runs:
           fi
 
           for attempt in 1 2; do
+            AGY_LOG_FILE="${RUNNER_TEMP}/agy-cli.log"
             args=(
               --no-server
               --disable-slash-commands
+              --log-file "$AGY_LOG_FILE"
               --settings "$SETTINGS_JSON"
               --model "$M"
               --output-format stream-json
@@ -242,9 +244,33 @@ runs:
             fi
             args+=(-p "$PROMPT_TEXT")
 
-            echo "Invoking agy with model=$M effort=${EFFORT_FOR_M:-default} allow_edits=$ALLOW_EDITS (attempt $attempt)"
+            echo "[agy] invoking model=$M effort=${EFFORT_FOR_M:-default} timeout=$TIMEOUT allow_edits=$ALLOW_EDITS (attempt $attempt)"
             : > "$RESULT_FILE"
             : > "$STDERR_FILE"
+            : > "$AGY_LOG_FILE"
+
+            # Stream internal retry/503/429 events from agy's log file in real time
+            # using a single process so kill "$TAIL_PID" never leaves orphan pipes.
+            python3 -u -c '
+        import re, sys, time
+        from pathlib import Path
+        pat = re.compile(r"retrying in|Error (429|500|503|504)|UNAUTHENTICATED|API_KEY_INVALID|RESOURCE_EXHAUSTED|DEADLINE_EXCEEDED")
+        path = Path(sys.argv[1])
+        pos = 0
+        while True:
+            try:
+                if path.exists():
+                    with path.open("r", encoding="utf-8", errors="replace") as fh:
+                        fh.seek(pos)
+                        for line in fh:
+                            if pat.search(line):
+                                print(f"[agy-log] {line.rstrip()}", flush=True)
+                        pos = fh.tell()
+            except OSError:
+                pass
+            time.sleep(0.5)
+        ' "$AGY_LOG_FILE" &
+            TAIL_PID=$!
 
             set +e
             agy "${args[@]}" 2> >(tee "$STDERR_FILE" >&2) | python3 -u -c '
@@ -318,6 +344,9 @@ runs:
         ' "$RESULT_FILE"
             EXIT_CODE="${PIPESTATUS[0]}"
             set -e
+
+            kill "$TAIL_PID" 2>/dev/null || true
+            wait "$TAIL_PID" 2>/dev/null || true
 
             RUN_STATUS="$(jq -r '.status // empty' "$RESULT_FILE" 2>/dev/null || true)"
             if [[ "$EXIT_CODE" -eq 0 && "$RUN_STATUS" == "SUCCESS" ]]; then
@@ -406,6 +435,12 @@ runs:
 
             if grep -qE '429|RESOURCE_EXHAUSTED|quota|rate limit' <<< "$LAST_ERROR"; then
               echo "::warning::Rate/quota limit on model $M; waiting 5s before fallback"
+              sleep 5
+              break
+            fi
+
+            if grep -qE '503|UNAVAILABLE|high demand' <<< "$LAST_ERROR"; then
+              echo "::warning::Upstream capacity spike (503/UNAVAILABLE) on model $M; waiting 5s before fallback"
               sleep 5
               break
             fi

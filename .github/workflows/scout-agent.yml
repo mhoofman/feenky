@@ -80,6 +80,7 @@ env:
 jobs:
   scout:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     concurrency:
       group: scout-agent
       cancel-in-progress: false
@@ -239,6 +240,7 @@ jobs:
           dst.write_text(json.dumps(enriched), encoding="utf-8")
           PY
 
+          git ls-files > "${RUNNER_TEMP}/file-tree.txt"
           git log -n 25 --oneline > "${RUNNER_TEMP}/git-log.txt"
 
           POLICY_ARGS=()
@@ -251,6 +253,7 @@ jobs:
             --repo-root "$PWD" \
             --focus "$FOCUS" \
             --max-proposals "$EFFECTIVE_MAX_NEW" \
+            --file-tree-file "${RUNNER_TEMP}/file-tree.txt" \
             --git-log-file "${RUNNER_TEMP}/git-log.txt" \
             --open-issues-json "${RUNNER_TEMP}/open-issues.json" \
             --closed-proposals-json "${RUNNER_TEMP}/closed-proposals.json" \
