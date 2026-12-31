@@ -367,6 +367,8 @@ jobs:
                       continue
 
                   runs_pages = gh_json(f"repos/{repo}/commits/{head_sha}/check-runs?per_page=100", [])
+                  if isinstance(runs_pages, dict):
+                      runs_pages = [runs_pages]
                   check_runs = []
                   if isinstance(runs_pages, list):
                       for page in runs_pages:
