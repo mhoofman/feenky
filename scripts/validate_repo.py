@@ -13,9 +13,16 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-import yaml
-
 REPO_ROOT = Path(__file__).resolve().parent.parent
+_SHA40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+_SELF_ACTION_PREFIX = "mhoofman/feenky/"
+
+
+def _load_yaml(path: Path) -> Any:
+    import yaml
+
+    with path.open("r", encoding="utf-8") as fh:
+        return yaml.safe_load(fh)
 
 
 def validate_yaml_and_bash() -> None:
@@ -29,8 +36,7 @@ def validate_yaml_and_bash() -> None:
     for path_str in yaml_files:
         path = Path(path_str)
         rel = path.relative_to(REPO_ROOT)
-        with path.open("r", encoding="utf-8") as fh:
-            data: Any = yaml.safe_load(fh)
+        data = _load_yaml(path)
         print(f"OK YAML: {rel}")
 
         if str(rel).startswith(".github/workflows/"):
@@ -52,6 +58,98 @@ def _check_bash_step(step: dict[str, Any], label: str) -> None:
     print(f"OK bash -n: {label}")
 
 
+def check_action_ref(uses: Any) -> str | None:
+    """Return an error reason if `uses` is not an allowed or 40-char SHA-pinned reference."""
+    if not isinstance(uses, str) or not uses.strip():
+        return "empty or non-string uses reference"
+
+    ref_str = uses.strip()
+    if ref_str.startswith("./"):
+        parts = ref_str[2:].split("/")
+        if len(ref_str) <= 2 or not any(parts) or ".." in parts:
+            return f"invalid local action reference {ref_str!r}"
+        return None
+
+    if ref_str.startswith(_SELF_ACTION_PREFIX):
+        path_part = ref_str.partition("@")[0]
+        if ".." in path_part.split("/"):
+            return f"invalid self-reference {ref_str!r}"
+        return None
+
+    target, sep, ref = ref_str.partition("@")
+    target_parts = target.split("/")
+    if not sep or not ref or len(target_parts) < 2 or not all(target_parts):
+        return f"unpinned action reference {ref_str!r} (expected owner/repo@<40-char-sha>)"
+
+    if not _SHA40_RE.fullmatch(ref):
+        return (
+            f"third-party action reference {ref_str!r} must be pinned to a "
+            "40-character hex commit SHA"
+        )
+    return None
+
+
+def find_unpinned_actions(data: Any, label: str = "<input>") -> list[str]:
+    """Inspect a parsed workflow or composite action dict for unpinned `uses:` entries."""
+    if not isinstance(data, dict):
+        return []
+
+    violations: list[str] = []
+
+    jobs = data.get("jobs")
+    if isinstance(jobs, dict):
+        for job_id, job in jobs.items():
+            if not isinstance(job, dict):
+                continue
+            job_uses = job.get("uses")
+            if job_uses is not None:
+                err = check_action_ref(job_uses)
+                if err:
+                    violations.append(f"{label} / {job_id}: {err}")
+            steps = job.get("steps")
+            if isinstance(steps, list):
+                for idx, step in enumerate(steps, start=1):
+                    if not isinstance(step, dict) or step.get("uses") is None:
+                        continue
+                    err = check_action_ref(step.get("uses"))
+                    if err:
+                        step_label = step.get("name") or step.get("id") or f"step #{idx}"
+                        violations.append(f"{label} / {job_id} / {step_label}: {err}")
+
+    runs = data.get("runs")
+    if isinstance(runs, dict):
+        steps = runs.get("steps")
+        if isinstance(steps, list):
+            for idx, step in enumerate(steps, start=1):
+                if not isinstance(step, dict) or step.get("uses") is None:
+                    continue
+                err = check_action_ref(step.get("uses"))
+                if err:
+                    step_label = step.get("name") or step.get("id") or f"step #{idx}"
+                    violations.append(f"{label} / {step_label}: {err}")
+
+    return violations
+
+
+def validate_action_pinning(repo_root: Path = REPO_ROOT) -> None:
+    workflow_files = sorted(glob.glob(str(repo_root / ".github/workflows/*.yml")))
+    action_files = sorted(glob.glob(str(repo_root / "actions/*/action.yml")))
+
+    violations: list[str] = []
+    for path_str in [*workflow_files, *action_files]:
+        path = Path(path_str)
+        rel = path.relative_to(repo_root)
+        data = _load_yaml(path)
+        file_violations = find_unpinned_actions(data, str(rel))
+        if file_violations:
+            violations.extend(file_violations)
+        else:
+            print(f"OK pinning: {rel}")
+
+    if violations:
+        sys.exit("Action pinning check failed:\n" + "\n".join(f"- {v}" for v in violations))
+
+
 def validate_json_schemas() -> None:
     schema_files = [
         str(Path(p).relative_to(REPO_ROOT))
@@ -71,8 +169,7 @@ def validate_json_schemas() -> None:
 
 def smoke_test_run_agy_extractor() -> None:
     action_path = REPO_ROOT / "actions/run-agy/action.yml"
-    with action_path.open("r", encoding="utf-8") as fh:
-        action = yaml.safe_load(fh)
+    action = _load_yaml(action_path)
 
     run_script = action["runs"]["steps"][1]["run"]
     match = re.search(r'STRUCTURED="\$\(python3.*?\n\s*\)"', run_script, re.DOTALL)
@@ -119,8 +216,7 @@ def smoke_test_run_agy_extractor() -> None:
 
 def smoke_test_run_agy_stream_parser() -> None:
     action_path = REPO_ROOT / "actions/run-agy/action.yml"
-    with action_path.open("r", encoding="utf-8") as fh:
-        action = yaml.safe_load(fh)
+    action = _load_yaml(action_path)
 
     run_script = action["runs"]["steps"][1]["run"]
     match = re.search(
@@ -218,6 +314,7 @@ def smoke_test_run_agy_stream_parser() -> None:
 
 def main() -> int:
     validate_yaml_and_bash()
+    validate_action_pinning()
     validate_json_schemas()
     smoke_test_run_agy_extractor()
     smoke_test_run_agy_stream_parser()
