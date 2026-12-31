@@ -1,0 +1,64 @@
+name: Feenky Builder
+
+on:
+  schedule:
+    - cron: "0 14 * * 1"
+  issues:
+    types: [labeled]
+  pull_request_review:
+    types: [submitted]
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches:
+      - "feenky/**"
+  workflow_dispatch:
+    inputs:
+      issue_number:
+        description: "Optional issue number to implement"
+        type: string
+        required: false
+        default: ""
+      pr_number:
+        description: "Optional open Feenky PR number to follow up"
+        type: string
+        required: false
+        default: ""
+      dry_run:
+        description: "Override BUILDER_DRY_RUN repo variable ('true' or 'false'; blank uses repo var or 'true')"
+        type: string
+        required: false
+        default: ""
+      gemini_model:
+        description: "Optional Gemini model override"
+        type: string
+        required: false
+        default: ""
+      gemini_effort:
+        description: "Optional effort override (low, medium, high, xhigh)"
+        type: choice
+        options: ["low", "medium", "high", "xhigh"]
+        default: "high"
+
+permissions:
+  contents: read
+
+jobs:
+  builder:
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+      issues: read
+      pull-requests: read
+      id-token: write
+    uses: ./.github/workflows/implement-agent.yml
+    with:
+      issue_number: ${{ inputs.issue_number || '' }}
+      pr_number: ${{ inputs.pr_number || '' }}
+      dry_run: ${{ inputs.dry_run || '' }}
+      gemini_model: ${{ inputs.gemini_model || '' }}
+      gemini_effort: ${{ inputs.gemini_effort || 'high' }}
+    secrets:
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}

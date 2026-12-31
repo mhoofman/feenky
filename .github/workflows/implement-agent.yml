@@ -1,0 +1,1197 @@
+name: Builder Agent
+
+on:
+  workflow_call:
+    inputs:
+      issue_number:
+        description: "Optional issue number to implement (used with workflow_dispatch)"
+        type: string
+        required: false
+        default: ""
+      pr_number:
+        description: "Optional open Feenky PR number to follow up (used with workflow_dispatch)"
+        type: string
+        required: false
+        default: ""
+      dry_run:
+        description: "Override BUILDER_DRY_RUN repo variable ('true' or 'false'; blank uses repo var or 'true')"
+        type: string
+        required: false
+        default: ""
+      allowed_actors:
+        description: "Comma-separated GitHub logins authorized to trigger/approve Builder runs (blank uses repository owner)"
+        type: string
+        required: false
+        default: ""
+      max_open_prs:
+        description: "Override BUILDER_MAX_OPEN_PRS repo variable (blank uses repo var or '1')"
+        type: string
+        required: false
+        default: ""
+      max_followup_attempts:
+        description: "Override BUILDER_MAX_FOLLOWUP_ATTEMPTS repo variable (blank uses repo var or '2')"
+        type: string
+        required: false
+        default: ""
+      gemini_model:
+        description: "Override GEMINI_MODEL repo variable (blank uses repo var or 'gemini-4-hydrogen')"
+        type: string
+        required: false
+        default: ""
+      gemini_effort:
+        description: "Reasoning effort for agy (low, medium, high, xhigh; default: high)"
+        type: string
+        required: false
+        default: "high"
+      timeout:
+        description: "Per-model agy print timeout (default: 15m)"
+        type: string
+        required: false
+        default: "15m"
+      policy_file:
+        description: "Optional repo-relative markdown policy file injected into prompts"
+        type: string
+        required: false
+        default: ""
+      exclude_check_names:
+        description: "Optional comma-separated extra check/status names to ignore when aggregating PR checks"
+        type: string
+        required: false
+        default: ""
+      app_client_id:
+        description: "Override APP_CLIENT_ID repo variable for the GitHub App"
+        type: string
+        required: false
+        default: ""
+      aws_notify_role_arn:
+        description: "Optional AWS IAM role ARN for OIDC SNS notifications (overrides AWS_NOTIFY_ROLE_ARN var)"
+        type: string
+        required: false
+        default: ""
+      sns_topic_arn:
+        description: "Optional AWS SNS topic ARN for ready/escalation notifications (overrides SNS_TOPIC_ARN var)"
+        type: string
+        required: false
+        default: ""
+      aws_region:
+        description: "Optional AWS region for SNS notifications (overrides AWS_REGION var or 'us-east-1')"
+        type: string
+        required: false
+        default: ""
+    secrets:
+      GEMINI_API_KEY:
+        description: "Google AI Studio GEMINI_API_KEY for headless agy"
+        required: true
+      APP_PRIVATE_KEY:
+        description: "GitHub App private key for bot authentication"
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  builder:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    concurrency:
+      group: feenky-builder
+      cancel-in-progress: false
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      github.event_name == 'schedule' ||
+      (
+        github.event_name == 'issues' &&
+        github.event.action == 'labeled' &&
+        github.event.label.name == 'feenky:approved'
+      ) ||
+      (
+        github.event_name == 'pull_request_review' &&
+        github.event.action == 'submitted' &&
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        startsWith(github.event.pull_request.head.ref, 'feenky/')
+      ) ||
+      (
+        github.event_name == 'workflow_run' &&
+        github.event.workflow_run.event == 'pull_request' &&
+        github.event.workflow_run.conclusion != 'cancelled' &&
+        github.event.workflow_run.conclusion != 'skipped' &&
+        github.event.workflow_run.head_repository.full_name == github.repository &&
+        startsWith(github.event.workflow_run.head_branch, 'feenky/')
+      )
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+      issues: read
+      pull-requests: read
+      id-token: write
+
+    steps:
+      - name: Fetch Feenky scripts and schemas
+        env:
+          WORKFLOW_REPO: ${{ job.workflow_repository }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          FEENKY_DIR="${RUNNER_TEMP}/feenky"
+          rm -rf "$FEENKY_DIR"
+          git init -q "$FEENKY_DIR"
+          git -C "$FEENKY_DIR" fetch -q --depth 1 "https://github.com/${WORKFLOW_REPO}.git" "$WORKFLOW_SHA"
+          git -C "$FEENKY_DIR" checkout -q FETCH_HEAD
+          echo "FEENKY_DIR=${FEENKY_DIR}" >> "$GITHUB_ENV"
+
+      - name: Checkout trusted default branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 1
+
+      - name: Verify triggering actor and plan work
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          WORKFLOW_NAME: ${{ github.workflow }}
+          REPO: ${{ github.repository }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          REPO_VISIBILITY: ${{ github.event.repository.visibility || '' }}
+          ACTOR: ${{ github.actor }}
+          ACTOR_TYPE: ${{ github.event.sender.type || '' }}
+          EVENT_ISSUE_NUMBER: ${{ github.event.issue.number || '' }}
+          EVENT_PR_NUMBER: ${{ github.event.pull_request.number || '' }}
+          WR_PR_NUMBER: ${{ github.event.workflow_run.pull_requests[0].number || '' }}
+          WR_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch || '' }}
+          WR_HEAD_SHA: ${{ github.event.workflow_run.head_sha || '' }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch || 'main' }}
+          INPUT_ISSUE_NUMBER: ${{ inputs.issue_number }}
+          INPUT_PR_NUMBER: ${{ inputs.pr_number }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          INPUT_ALLOWED_ACTORS: ${{ inputs.allowed_actors }}
+          INPUT_MAX_OPEN_PRS: ${{ inputs.max_open_prs }}
+          INPUT_MAX_FOLLOWUP_ATTEMPTS: ${{ inputs.max_followup_attempts }}
+          INPUT_POLICY_FILE: ${{ inputs.policy_file }}
+          INPUT_EXCLUDE_CHECK_NAMES: ${{ inputs.exclude_check_names }}
+          INPUT_AWS_NOTIFY_ROLE_ARN: ${{ inputs.aws_notify_role_arn }}
+          INPUT_SNS_TOPIC_ARN: ${{ inputs.sns_topic_arn }}
+          INPUT_AWS_REGION: ${{ inputs.aws_region }}
+          VAR_DRY_RUN: ${{ vars.BUILDER_DRY_RUN || 'true' }}
+          VAR_ALLOWED_ACTORS: ${{ vars.FEENKY_ALLOWED_ACTORS || '' }}
+          VAR_MAX_OPEN_PRS: ${{ vars.BUILDER_MAX_OPEN_PRS || '1' }}
+          VAR_MAX_FOLLOWUP_ATTEMPTS: ${{ vars.BUILDER_MAX_FOLLOWUP_ATTEMPTS || '2' }}
+          VAR_AWS_NOTIFY_ROLE_ARN: ${{ vars.AWS_NOTIFY_ROLE_ARN || '' }}
+          VAR_SNS_TOPIC_ARN: ${{ vars.SNS_TOPIC_ARN || '' }}
+          VAR_AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
+        run: |
+          set -euo pipefail
+
+          DRY_RUN="${INPUT_DRY_RUN:-$VAR_DRY_RUN}"
+          [[ -z "$DRY_RUN" ]] && DRY_RUN="true"
+
+          ALLOWED_ACTORS="${INPUT_ALLOWED_ACTORS:-$VAR_ALLOWED_ACTORS}"
+
+          MAX_OPEN_PRS="${INPUT_MAX_OPEN_PRS:-$VAR_MAX_OPEN_PRS}"
+          [[ -z "$MAX_OPEN_PRS" ]] && MAX_OPEN_PRS="1"
+
+          MAX_FOLLOWUP_ATTEMPTS="${INPUT_MAX_FOLLOWUP_ATTEMPTS:-$VAR_MAX_FOLLOWUP_ATTEMPTS}"
+          [[ -z "$MAX_FOLLOWUP_ATTEMPTS" ]] && MAX_FOLLOWUP_ATTEMPTS="2"
+
+          AWS_NOTIFY_ROLE_ARN="${INPUT_AWS_NOTIFY_ROLE_ARN:-$VAR_AWS_NOTIFY_ROLE_ARN}"
+          SNS_TOPIC_ARN="${INPUT_SNS_TOPIC_ARN:-$VAR_SNS_TOPIC_ARN}"
+          AWS_REGION="${INPUT_AWS_REGION:-$VAR_AWS_REGION}"
+          [[ -z "$AWS_REGION" ]] && AWS_REGION="us-east-1"
+
+          write_common() {
+            local action="$1"
+            local reason="${2:-}"
+            local delim="PLAN_${RANDOM}_${RANDOM}_$$"
+            {
+              echo "action=${action}"
+              echo "dry_run=${DRY_RUN}"
+              echo "allowed_actors=${ALLOWED_ACTORS}"
+              echo "max_open_prs=${MAX_OPEN_PRS}"
+              echo "max_followup_attempts=${MAX_FOLLOWUP_ATTEMPTS}"
+              echo "base_ref=${DEFAULT_BRANCH}"
+              echo "policy_file=${INPUT_POLICY_FILE}"
+              echo "exclude_check_names=${INPUT_EXCLUDE_CHECK_NAMES}"
+              echo "aws_notify_role_arn=${AWS_NOTIFY_ROLE_ARN}"
+              echo "sns_topic_arn=${SNS_TOPIC_ARN}"
+              echo "aws_region=${AWS_REGION}"
+              echo "reason<<${delim}"
+              printf '%s\n' "$reason"
+              echo "$delim"
+            } >> "$GITHUB_OUTPUT"
+          }
+
+          skip() {
+            local msg="$1"
+            echo "Skipping Builder run: ${msg}"
+            {
+              echo "### Feenky Builder skipped"
+              echo ""
+              echo "$msg"
+            } >> "$GITHUB_STEP_SUMMARY"
+            write_common "none" "$msg"
+            exit 0
+          }
+
+          ACTOR_ARGS=(--repo-owner "$REPO_OWNER")
+          if [[ -n "$ALLOWED_ACTORS" ]]; then
+            ACTOR_ARGS+=(--allowed-actor "$ALLOWED_ACTORS")
+          fi
+
+          # Fail-closed actor verification for human-initiated events.
+          if [[ "$EVENT_NAME" == "workflow_dispatch" || "$EVENT_NAME" == "issues" || "$EVENT_NAME" == "pull_request_review" ]]; then
+            python3 "$FEENKY_DIR/scripts/actor_gate.py" \
+              --actor "$ACTOR" \
+              --actor-type "$ACTOR_TYPE" \
+              --repo-visibility "$REPO_VISIBILITY" \
+              "${ACTOR_ARGS[@]}" \
+              --output-json "${RUNNER_TEMP}/actor-gate.json"
+            cat "${RUNNER_TEMP}/actor-gate.json"
+            ACTOR_ALLOWED=$(jq -r '.allowed' "${RUNNER_TEMP}/actor-gate.json")
+            if [[ "$ACTOR_ALLOWED" != "true" ]]; then
+              ACTOR_REASONS=$(jq -r '.reasons | join("; ")' "${RUNNER_TEMP}/actor-gate.json")
+              skip "Unauthorized actor: ${ACTOR_REASONS}"
+            fi
+          fi
+
+          gh api --paginate "repos/${REPO}/pulls?state=open&per_page=100" \
+            --jq '.' | jq -s 'add // []' > "${RUNNER_TEMP}/open-prs.json"
+
+          build_prs_context() {
+            local target_pr="${1:-}"
+            local include_non_feenky="${2:-false}"
+            python3 - "$FEENKY_DIR" "$REPO" "$WORKFLOW_NAME" "$INPUT_EXCLUDE_CHECK_NAMES" "$target_pr" "$include_non_feenky" "${RUNNER_TEMP}/open-prs.json" "${RUNNER_TEMP}/prs-context.json" <<'PY'
+          import json
+          import subprocess
+          import sys
+          import tempfile
+          from pathlib import Path
+
+          feenky_dir = Path(sys.argv[1])
+          repo = sys.argv[2]
+          workflow_name = sys.argv[3]
+          extra_excludes_raw = sys.argv[4]
+          target_pr_raw = sys.argv[5].strip()
+          include_non_feenky = sys.argv[6].strip().lower() == "true"
+          open_prs_path = Path(sys.argv[7])
+          out_path = Path(sys.argv[8])
+
+          sys.path.insert(0, str(feenky_dir / "scripts"))
+          import check_pr_checks  # noqa: E402
+          import wip_gate  # noqa: E402
+
+          target_pr = int(target_pr_raw) if target_pr_raw.isdigit() else None
+          extra_excludes = [
+              "Builder Agent",
+              "Feenky Builder",
+              "builder",
+              "implement-agent",
+          ]
+          if workflow_name:
+              extra_excludes.append(workflow_name)
+          for item in extra_excludes_raw.split(","):
+              cleaned = item.strip()
+              if cleaned:
+                  extra_excludes.append(cleaned)
+
+          def gh_json(endpoint: str, default):
+              res = subprocess.run(
+                  ["gh", "api", "--paginate", endpoint],
+                  text=True,
+                  capture_output=True,
+              )
+              if res.returncode != 0 or not res.stdout.strip():
+                  return default
+              try:
+                  decoder = json.JSONDecoder()
+                  idx = 0
+                  chunks = []
+                  text = res.stdout
+                  while idx < len(text):
+                      while idx < len(text) and text[idx].isspace():
+                          idx += 1
+                      if idx >= len(text):
+                          break
+                      obj, idx = decoder.raw_decode(text, idx)
+                      chunks.append(obj)
+                  if not chunks:
+                      return default
+                  if all(isinstance(c, list) for c in chunks):
+                      merged = []
+                      for c in chunks:
+                          merged.extend(c)
+                      return merged
+                  if len(chunks) == 1:
+                      return chunks[0]
+                  return chunks
+              except json.JSONDecodeError:
+                  return default
+
+          def gh_single(endpoint: str, default):
+              res = subprocess.run(
+                  ["gh", "api", endpoint],
+                  text=True,
+                  capture_output=True,
+              )
+              if res.returncode != 0 or not res.stdout.strip():
+                  return default
+              try:
+                  return json.loads(res.stdout)
+              except json.JSONDecodeError:
+                  return default
+
+          prs = json.loads(open_prs_path.read_text(encoding="utf-8"))
+          contexts = []
+          with tempfile.TemporaryDirectory() as tmpdir:
+              for pr in prs if isinstance(prs, list) else []:
+                  if not isinstance(pr, dict):
+                      continue
+                  num = pr.get("number")
+                  if not isinstance(num, int):
+                      continue
+                  if target_pr is not None and num != target_pr:
+                      continue
+                  head_repo = ((pr.get("head") or {}).get("repo") or {}).get("full_name") or ""
+                  if head_repo and head_repo != repo:
+                      continue
+                  if wip_gate.is_dependabot_pr(pr):
+                      continue
+                  if not include_non_feenky and not wip_gate.is_feenky_pr(pr):
+                      continue
+                  head_sha = str((pr.get("head") or {}).get("sha") or "")
+                  if not head_sha:
+                      continue
+
+                  runs_pages = gh_json(f"repos/{repo}/commits/{head_sha}/check-runs?per_page=100", [])
+                  check_runs = []
+                  if isinstance(runs_pages, list):
+                      for page in runs_pages:
+                          if isinstance(page, dict) and isinstance(page.get("check_runs"), list):
+                              check_runs.extend(page["check_runs"])
+                          elif isinstance(page, dict) and "name" in page:
+                              check_runs.append(page)
+                  status_json = gh_single(f"repos/{repo}/commits/{head_sha}/status", {"statuses": []})
+                  checks = check_pr_checks.evaluate(
+                      check_runs=check_runs,
+                      commit_statuses=status_json,
+                      exclude_names=extra_excludes,
+                  )
+                  reviews = gh_json(f"repos/{repo}/pulls/{num}/reviews?per_page=100", [])
+                  review_comments = gh_json(f"repos/{repo}/pulls/{num}/comments?per_page=100", [])
+                  issue_comments = gh_json(f"repos/{repo}/issues/{num}/comments?per_page=100", [])
+                  commit_data = gh_single(f"repos/{repo}/commits/{head_sha}", {})
+                  head_committed_at = (
+                      ((commit_data.get("commit") or {}).get("committer") or {}).get("date")
+                      or ((commit_data.get("commit") or {}).get("author") or {}).get("date")
+                      or ""
+                  )
+                  contexts.append(
+                      {
+                          "pr": pr,
+                          "checks": checks,
+                          "reviews": reviews if isinstance(reviews, list) else [],
+                          "review_comments": review_comments if isinstance(review_comments, list) else [],
+                          "issue_comments": issue_comments if isinstance(issue_comments, list) else [],
+                          "head_committed_at": head_committed_at,
+                      }
+                  )
+                  _ = tmpdir
+
+          out_path.write_text(json.dumps(contexts, indent=2) + "\n", encoding="utf-8")
+          PY
+          }
+
+          emit_pr_action() {
+            local decision_file="$1"
+            local action pr_number base_ref head_ref head_sha pr_url failed_checks reason delim
+            action=$(jq -r '.action' "$decision_file")
+            pr_number=$(jq -r '.pr_number // ""' "$decision_file")
+            base_ref=$(jq -r '.pr.base.ref // ""' "$decision_file")
+            head_ref=$(jq -r '.pr.head.ref // ""' "$decision_file")
+            head_sha=$(jq -r '.pr.head.sha // ""' "$decision_file")
+            pr_url=$(jq -r '.pr.html_url // ""' "$decision_file")
+            failed_checks=$(jq -r '(.checks.failed_checks // []) | join(", ")' "$decision_file")
+            reason=$(jq -r '.reason // ""' "$decision_file")
+            delim="PR_ACT_${RANDOM}_${RANDOM}_$$"
+            {
+              echo "action=${action}"
+              echo "pr_number=${pr_number}"
+              echo "base_ref=${base_ref:-$DEFAULT_BRANCH}"
+              echo "head_ref=${head_ref}"
+              echo "head_sha=${head_sha}"
+              echo "pr_url=${pr_url}"
+              echo "dry_run=${DRY_RUN}"
+              echo "allowed_actors=${ALLOWED_ACTORS}"
+              echo "max_open_prs=${MAX_OPEN_PRS}"
+              echo "max_followup_attempts=${MAX_FOLLOWUP_ATTEMPTS}"
+              echo "policy_file=${INPUT_POLICY_FILE}"
+              echo "exclude_check_names=${INPUT_EXCLUDE_CHECK_NAMES}"
+              echo "aws_notify_role_arn=${AWS_NOTIFY_ROLE_ARN}"
+              echo "sns_topic_arn=${SNS_TOPIC_ARN}"
+              echo "aws_region=${AWS_REGION}"
+              echo "failed_checks<<${delim}"
+              printf '%s\n' "$failed_checks"
+              echo "$delim"
+              echo "reason<<${delim}"
+              printf '%s\n' "$reason"
+              echo "$delim"
+            } >> "$GITHUB_OUTPUT"
+            jq '{pr, feedback}' "$decision_file" > "${RUNNER_TEMP}/selected-pr.json"
+            jq '.feedback // []' "$decision_file" > "${RUNNER_TEMP}/selected-feedback.json"
+            jq '.pr // {}' "$decision_file" > "${RUNNER_TEMP}/pr.json"
+            exit 0
+          }
+
+          plan_issue() {
+            local target_issue="${1:-}"
+            local skip_label_check="${2:-false}"
+
+            python3 "$FEENKY_DIR/scripts/wip_gate.py" \
+              --prs-json "${RUNNER_TEMP}/open-prs.json" \
+              --max-open-prs "$MAX_OPEN_PRS" \
+              --output-json "${RUNNER_TEMP}/wip-gate.json"
+            cat "${RUNNER_TEMP}/wip-gate.json"
+            WIP_ALLOWED=$(jq -r '.allowed' "${RUNNER_TEMP}/wip-gate.json")
+            if [[ "$WIP_ALLOWED" != "true" ]]; then
+              WIP_REASON=$(jq -r '.reasons | join("; ")' "${RUNNER_TEMP}/wip-gate.json")
+              skip "WIP cap reached: ${WIP_REASON}"
+            fi
+
+            if [[ -n "$target_issue" ]]; then
+              gh api "repos/${REPO}/issues/${target_issue}" | jq -s '.' > "${RUNNER_TEMP}/candidate-issues.json"
+            else
+              gh api --paginate "repos/${REPO}/issues?state=open&labels=feenky:approved&per_page=100" \
+                --jq '.' | jq -s 'add // []' > "${RUNNER_TEMP}/candidate-issues.json"
+            fi
+
+            python3 - "$REPO" "${RUNNER_TEMP}/candidate-issues.json" "${RUNNER_TEMP}/events-by-issue.json" <<'PY'
+          import json
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          repo = sys.argv[1]
+          issues = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
+          events_by_issue = {}
+          for item in issues if isinstance(issues, list) else []:
+              if not isinstance(item, dict) or "pull_request" in item:
+                  continue
+              num = item.get("number")
+              if not isinstance(num, int):
+                  continue
+              res = subprocess.run(
+                  ["gh", "api", "--paginate", f"repos/{repo}/issues/{num}/events?per_page=100"],
+                  text=True,
+                  capture_output=True,
+              )
+              if res.returncode != 0 or not res.stdout.strip():
+                  events_by_issue[str(num)] = []
+                  continue
+              decoder = json.JSONDecoder()
+              idx = 0
+              merged = []
+              text = res.stdout
+              while idx < len(text):
+                  while idx < len(text) and text[idx].isspace():
+                      idx += 1
+                  if idx >= len(text):
+                      break
+                  try:
+                      obj, idx = decoder.raw_decode(text, idx)
+                  except json.JSONDecodeError:
+                      break
+                  if isinstance(obj, list):
+                      merged.extend(obj)
+              events_by_issue[str(num)] = merged
+          Path(sys.argv[3]).write_text(json.dumps(events_by_issue, indent=2) + "\n", encoding="utf-8")
+          PY
+
+            SEL_ARGS=(
+              select-approved-issue
+              --issues-json "${RUNNER_TEMP}/candidate-issues.json"
+              --open-prs-json "${RUNNER_TEMP}/open-prs.json"
+              --events-by-issue-json "${RUNNER_TEMP}/events-by-issue.json"
+              "${ACTOR_ARGS[@]}"
+              --output-json "${RUNNER_TEMP}/selected-issue.json"
+            )
+            if [[ -n "$target_issue" ]]; then
+              SEL_ARGS+=(--target-issue-number "$target_issue")
+            fi
+            if [[ "$skip_label_check" == "true" ]]; then
+              SEL_ARGS+=(--skip-label-event-check)
+            fi
+
+            python3 "$FEENKY_DIR/scripts/builder_agent.py" "${SEL_ARGS[@]}"
+            cat "${RUNNER_TEMP}/selected-issue.json"
+
+            ISSUE_NUMBER=$(jq -r '.issue_number // empty' "${RUNNER_TEMP}/selected-issue.json")
+            if [[ -z "$ISSUE_NUMBER" ]]; then
+              skip "No authorized feenky:approved issue eligible for implementation"
+            fi
+
+            BRANCH_NAME=$(jq -r '.branch_name' "${RUNNER_TEMP}/selected-issue.json")
+            jq '.selected' "${RUNNER_TEMP}/selected-issue.json" > "${RUNNER_TEMP}/issue.json"
+            ISSUE_URL=$(jq -r '.html_url // ""' "${RUNNER_TEMP}/issue.json")
+            ISSUE_TITLE=$(jq -r '.title // ""' "${RUNNER_TEMP}/issue.json")
+
+            {
+              echo "action=implement_issue"
+              echo "issue_number=${ISSUE_NUMBER}"
+              echo "issue_url=${ISSUE_URL}"
+              echo "branch_name=${BRANCH_NAME}"
+              echo "base_ref=${DEFAULT_BRANCH}"
+              echo "dry_run=${DRY_RUN}"
+              echo "allowed_actors=${ALLOWED_ACTORS}"
+              echo "max_open_prs=${MAX_OPEN_PRS}"
+              echo "max_followup_attempts=${MAX_FOLLOWUP_ATTEMPTS}"
+              echo "policy_file=${INPUT_POLICY_FILE}"
+              echo "exclude_check_names=${INPUT_EXCLUDE_CHECK_NAMES}"
+              echo "aws_notify_role_arn=${AWS_NOTIFY_ROLE_ARN}"
+              echo "sns_topic_arn=${SNS_TOPIC_ARN}"
+              echo "aws_region=${AWS_REGION}"
+              DELIM="ISSUE_REASON_${RANDOM}_${RANDOM}_$$"
+              echo "reason<<${DELIM}"
+              printf 'Implement approved issue #%s: %s\n' "$ISSUE_NUMBER" "$ISSUE_TITLE"
+              echo "$DELIM"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+
+          # Route based on triggering event.
+          if [[ "$EVENT_NAME" == "workflow_run" || "$EVENT_NAME" == "pull_request_review" || ( "$EVENT_NAME" == "workflow_dispatch" && -n "$INPUT_PR_NUMBER" ) ]]; then
+            TARGET_PR="${INPUT_PR_NUMBER:-${EVENT_PR_NUMBER:-$WR_PR_NUMBER}}"
+            if [[ -z "$TARGET_PR" && -n "$WR_HEAD_BRANCH" ]]; then
+              TARGET_PR=$(jq -r --arg br "$WR_HEAD_BRANCH" '.[] | select(.head.ref == $br) | .number' "${RUNNER_TEMP}/open-prs.json" | head -n 1 || true)
+            fi
+            if [[ -z "$TARGET_PR" ]]; then
+              skip "Could not resolve an open Feenky PR for event ${EVENT_NAME}"
+            fi
+
+            IGNORE_ESC="false"
+            if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+              IGNORE_ESC="true"
+            fi
+            build_prs_context "$TARGET_PR" "false"
+            if [[ "$EVENT_NAME" == "workflow_run" && -n "$WR_HEAD_SHA" ]]; then
+              ACTUAL_SHA=$(jq -r '.[0].pr.head.sha // empty' "${RUNNER_TEMP}/prs-context.json")
+              if [[ -n "$ACTUAL_SHA" && "$ACTUAL_SHA" != "$WR_HEAD_SHA" ]]; then
+                skip "PR #${TARGET_PR} head SHA (${ACTUAL_SHA}) moved past CI run SHA (${WR_HEAD_SHA})"
+              fi
+            fi
+
+            FP_ARGS=(
+              select-pr-followup
+              --prs-context-json "${RUNNER_TEMP}/prs-context.json"
+              --target-pr-number "$TARGET_PR"
+              --max-followup-attempts "$MAX_FOLLOWUP_ATTEMPTS"
+              "${ACTOR_ARGS[@]}"
+              --output-json "${RUNNER_TEMP}/pr-decision.json"
+            )
+            if [[ "$IGNORE_ESC" == "true" ]]; then
+              FP_ARGS+=(--ignore-escalation-labels)
+            fi
+            python3 "$FEENKY_DIR/scripts/builder_agent.py" "${FP_ARGS[@]}"
+            cat "${RUNNER_TEMP}/pr-decision.json"
+            ACT=$(jq -r '.action' "${RUNNER_TEMP}/pr-decision.json")
+            if [[ "$ACT" == "none" ]]; then
+              skip "$(jq -r '.reason' "${RUNNER_TEMP}/pr-decision.json")"
+            fi
+            emit_pr_action "${RUNNER_TEMP}/pr-decision.json"
+          fi
+
+          if [[ "$EVENT_NAME" == "issues" ]]; then
+            if [[ -z "$EVENT_ISSUE_NUMBER" ]]; then
+              skip "Missing issue number on issues event"
+            fi
+            plan_issue "$EVENT_ISSUE_NUMBER" "false"
+          fi
+
+          if [[ "$EVENT_NAME" == "workflow_dispatch" && -n "$INPUT_ISSUE_NUMBER" ]]; then
+            # Explicit dispatch by an authorized actor (already verified by actor_gate.py).
+            plan_issue "$INPUT_ISSUE_NUMBER" "true"
+          fi
+
+          # Priority loop (schedule or auto workflow_dispatch):
+          # 1. Existing open non-Dependabot Feenky PRs (review feedback -> red CI -> mark ready)
+          build_prs_context "" "false"
+          python3 "$FEENKY_DIR/scripts/builder_agent.py" select-pr-followup \
+            --prs-context-json "${RUNNER_TEMP}/prs-context.json" \
+            --max-followup-attempts "$MAX_FOLLOWUP_ATTEMPTS" \
+            "${ACTOR_ARGS[@]}" \
+            --output-json "${RUNNER_TEMP}/pr-decision.json"
+          cat "${RUNNER_TEMP}/pr-decision.json"
+          ACT=$(jq -r '.action' "${RUNNER_TEMP}/pr-decision.json")
+          if [[ "$ACT" != "none" ]]; then
+            emit_pr_action "${RUNNER_TEMP}/pr-decision.json"
+          fi
+
+          # 2. Enforce WIP cap & 3. Pick top authorized feenky:approved issue
+          plan_issue "" "false"
+
+      - name: Configure AWS credentials for optional SNS notifications
+        id: aws_creds
+        if: steps.plan.outputs.action != 'none' && steps.plan.outputs.aws_notify_role_arn != '' && steps.plan.outputs.sns_topic_arn != ''
+        continue-on-error: true
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ steps.plan.outputs.aws_notify_role_arn }}
+          aws-region: ${{ steps.plan.outputs.aws_region }}
+
+      - name: Mint GitHub App token
+        id: app_token
+        if: steps.plan.outputs.action != 'none'
+        continue-on-error: true
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ inputs.app_client_id || vars.APP_CLIENT_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-issues: write
+
+      - name: Verify GitHub App token and resolve bot identity
+        id: app_identity
+        if: steps.plan.outputs.action != 'none'
+        env:
+          APP_TOKEN: ${{ steps.app_token.outputs.token }}
+          APP_SLUG: ${{ steps.app_token.outputs.app-slug }}
+          APP_TOKEN_OUTCOME: ${{ steps.app_token.outcome }}
+          SNS_TOPIC_ARN: ${{ steps.plan.outputs.sns_topic_arn }}
+          AWS_CREDS_OUTCOME: ${{ steps.aws_creds.outcome }}
+          REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          if [[ "$APP_TOKEN_OUTCOME" != "success" || -z "$APP_TOKEN" || -z "$APP_SLUG" ]]; then
+            if [[ -n "$SNS_TOPIC_ARN" && "$AWS_CREDS_OUTCOME" == "success" ]]; then
+              SUBJECT="[${REPO}] Builder GitHub App token failed"
+              aws sns publish \
+                --topic-arn "$SNS_TOPIC_ARN" \
+                --subject "${SUBJECT:0:99}" \
+                --message "$(printf 'Failed to mint GitHub App token in %s (outcome=%s).\nRun: %s' "$REPO" "$APP_TOKEN_OUTCOME" "$RUN_URL")" \
+                || echo "::warning::Failed to publish SNS notification"
+            fi
+            echo "::error::Failed to mint GitHub App token (outcome=${APP_TOKEN_OUTCOME})"
+            exit 1
+          fi
+
+          BOT_LOGIN="${APP_SLUG}[bot]"
+          BOT_USER_ID=$(GH_TOKEN="$APP_TOKEN" gh api "/users/${BOT_LOGIN}" --jq '.id' 2>/dev/null || true)
+          if [[ -z "$BOT_USER_ID" || ! "$BOT_USER_ID" =~ ^[0-9]+$ ]]; then
+            echo "::error::Failed to resolve numeric user ID for ${BOT_LOGIN}"
+            exit 1
+          fi
+
+          BOT_EMAIL="${BOT_USER_ID}+${BOT_LOGIN}@users.noreply.github.com"
+          echo "Authenticated as ${BOT_LOGIN} <${BOT_EMAIL}>"
+          {
+            echo "bot_login=${BOT_LOGIN}"
+            echo "bot_user_id=${BOT_USER_ID}"
+            echo "bot_email=${BOT_EMAIL}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Ensure automation labels exist
+        if: steps.plan.outputs.action != 'none' && steps.plan.outputs.dry_run != 'true'
+        env:
+          GH_TOKEN: ${{ steps.app_token.outputs.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh label create "feenky:approved" -R "$REPO" --color "0e8a16" --description "Approved for Feenky Builder implementation" --force
+          gh label create "feenky:ready" -R "$REPO" --color "1d76db" --description "Feenky PR with passing CI, ready for human review" --force
+          gh label create "needs-human" -R "$REPO" --color "fbca04" --description "Escalated for human judgment or intervention" --force
+
+      # -----------------------------------------------------------------------
+      # Branch 1 — Green CI on Feenky PR: Mark ready and notify
+      # -----------------------------------------------------------------------
+      - name: Mark PR ready for human review
+        if: steps.plan.outputs.action == 'mark_ready'
+        env:
+          GH_TOKEN: ${{ steps.app_token.outputs.token }}
+          REPO: ${{ github.repository }}
+          DRY_RUN: ${{ steps.plan.outputs.dry_run }}
+          PR_NUMBER: ${{ steps.plan.outputs.pr_number }}
+          PR_URL: ${{ steps.plan.outputs.pr_url }}
+          HEAD_SHA: ${{ steps.plan.outputs.head_sha }}
+          SNS_TOPIC_ARN: ${{ steps.plan.outputs.sns_topic_arn }}
+          AWS_CREDS_OUTCOME: ${{ steps.aws_creds.outcome }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          if [[ "$DRY_RUN" == "true" ]]; then
+            {
+              echo "### Feenky Builder [DRY RUN]"
+              echo ""
+              echo "Would apply \`feenky:ready\` and post ready comment on PR #${PR_NUMBER} (\`${HEAD_SHA:0:7}\`)."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          gh pr edit "$PR_NUMBER" -R "$REPO" --add-label "feenky:ready"
+          COMMENT_BODY=$(cat <<EOF
+          <!-- feenky:builder-ready sha=${HEAD_SHA} -->
+          All CI checks are green on \`${HEAD_SHA:0:7}\`. Marking this PR \`feenky:ready\` for human review.
+
+          Workflow run: ${RUN_URL}
+          EOF
+          )
+          gh pr comment "$PR_NUMBER" -R "$REPO" --body "$COMMENT_BODY"
+
+          if [[ -n "$SNS_TOPIC_ARN" && "$AWS_CREDS_OUTCOME" == "success" ]]; then
+            SUBJECT="[${REPO}] Ready for review: PR #${PR_NUMBER}"
+            aws sns publish \
+              --topic-arn "$SNS_TOPIC_ARN" \
+              --subject "${SUBJECT:0:99}" \
+              --message "$(printf '%s\nPR: %s\nHead: %s\nRun: %s' "$SUBJECT" "$PR_URL" "${HEAD_SHA:0:7}" "$RUN_URL")" \
+              || echo "::warning::Failed to publish SNS ready notification"
+          fi
+
+      # -----------------------------------------------------------------------
+      # Branch 2 — Dry-run summary for implement / follow-up
+      # -----------------------------------------------------------------------
+      - name: Record dry-run plan
+        if: >-
+          steps.plan.outputs.dry_run == 'true' &&
+          (
+            steps.plan.outputs.action == 'implement_issue' ||
+            steps.plan.outputs.action == 'followup_review' ||
+            steps.plan.outputs.action == 'followup_ci' ||
+            steps.plan.outputs.action == 'escalate_pr'
+          )
+        env:
+          GH_TOKEN: ${{ steps.app_token.outputs.token }}
+          REPO: ${{ github.repository }}
+          ACTION: ${{ steps.plan.outputs.action }}
+          ISSUE_NUMBER: ${{ steps.plan.outputs.issue_number }}
+          BRANCH_NAME: ${{ steps.plan.outputs.branch_name }}
+          PR_NUMBER: ${{ steps.plan.outputs.pr_number }}
+          REASON: ${{ steps.plan.outputs.reason }}
+        run: |
+          set -euo pipefail
+          {
+            echo "### Feenky Builder [DRY RUN]"
+            echo ""
+            echo "- **Action:** \`${ACTION}\`"
+            if [[ -n "$ISSUE_NUMBER" ]]; then
+              echo "- **Issue:** #${ISSUE_NUMBER} (branch \`${BRANCH_NAME}\`)"
+            fi
+            if [[ -n "$PR_NUMBER" ]]; then
+              echo "- **PR:** #${PR_NUMBER}"
+            fi
+            echo "- **Reason:** ${REASON}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [[ "$ACTION" == "implement_issue" && -n "$ISSUE_NUMBER" ]]; then
+            gh issue comment "$ISSUE_NUMBER" -R "$REPO" \
+              --body "[DRY RUN] Feenky Builder would create branch \`${BRANCH_NAME}\`, implement this issue with \`agy\` (control-plane protected), and open a PR linking \`Closes #${ISSUE_NUMBER}\`."
+          elif [[ -n "$PR_NUMBER" ]]; then
+            gh pr comment "$PR_NUMBER" -R "$REPO" \
+              --body "[DRY RUN] Feenky Builder would execute \`${ACTION}\`: ${REASON}"
+          fi
+
+      # -----------------------------------------------------------------------
+      # Branch 3 — Live Tier 1 implementation / follow-up
+      # -----------------------------------------------------------------------
+      - name: Checkout repository working copy
+        if: >-
+          steps.plan.outputs.dry_run != 'true' &&
+          (
+            steps.plan.outputs.action == 'implement_issue' ||
+            steps.plan.outputs.action == 'followup_review' ||
+            steps.plan.outputs.action == 'followup_ci'
+          )
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.plan.outputs.action == 'implement_issue' && steps.plan.outputs.base_ref || steps.plan.outputs.head_sha }}
+          path: work
+          fetch-depth: 0
+          token: ${{ steps.app_token.outputs.token }}
+
+      - name: Prepare branch and build agy prompt
+        id: prepare
+        if: >-
+          steps.plan.outputs.dry_run != 'true' &&
+          (
+            steps.plan.outputs.action == 'implement_issue' ||
+            steps.plan.outputs.action == 'followup_review' ||
+            steps.plan.outputs.action == 'followup_ci'
+          )
+        working-directory: work
+        env:
+          GH_TOKEN: ${{ steps.app_token.outputs.token }}
+          WORKFLOW_NAME: ${{ github.workflow }}
+          REPO: ${{ github.repository }}
+          ACTION: ${{ steps.plan.outputs.action }}
+          ISSUE_NUMBER: ${{ steps.plan.outputs.issue_number }}
+          BRANCH_NAME: ${{ steps.plan.outputs.branch_name }}
+          PR_NUMBER: ${{ steps.plan.outputs.pr_number }}
+          BASE_REF: ${{ steps.plan.outputs.base_ref }}
+          HEAD_REF: ${{ steps.plan.outputs.head_ref }}
+          HEAD_SHA: ${{ steps.plan.outputs.head_sha }}
+          FAILED_CHECKS: ${{ steps.plan.outputs.failed_checks }}
+          POLICY_FILE: ${{ steps.plan.outputs.policy_file }}
+        run: |
+          set -euo pipefail
+
+          write_out() {
+            local ready="$1"
+            local before_sha="${2:-}"
+            local esc="${3:-}"
+            local delim="PREP_${RANDOM}_${RANDOM}_$$"
+            {
+              echo "ready=${ready}"
+              echo "before_sha=${before_sha}"
+              echo "escalate_reason<<${delim}"
+              printf '%s\n' "$esc"
+              echo "$delim"
+            } >> "$GITHUB_OUTPUT"
+          }
+
+          POLICY_ARGS=()
+          if [[ -n "$POLICY_FILE" ]]; then
+            POLICY_ARGS+=(--policy-file "$POLICY_FILE")
+          fi
+
+          if [[ "$ACTION" == "implement_issue" ]]; then
+            EXISTING_BRANCH=$(git ls-remote --heads origin "refs/heads/${BRANCH_NAME}" || true)
+            if [[ -n "$EXISTING_BRANCH" ]]; then
+              write_out "false" "" "Remote branch '${BRANCH_NAME}' already exists unexpectedly; refusing to overwrite."
+              exit 0
+            fi
+            git checkout -b "$BRANCH_NAME"
+            BEFORE_SHA=$(git rev-parse HEAD)
+
+            gh api --paginate "repos/${REPO}/issues/${ISSUE_NUMBER}/comments?per_page=100" \
+              --jq '.' | jq -s 'add // []' > "${RUNNER_TEMP}/issue-comments.json"
+            git ls-files > "${RUNNER_TEMP}/file-tree.txt"
+
+            python3 "$FEENKY_DIR/scripts/builder_agent.py" build-implement-prompt \
+              --repo "$REPO" \
+              --repo-root "$PWD" \
+              --issue-json "${RUNNER_TEMP}/issue.json" \
+              --comments-json "${RUNNER_TEMP}/issue-comments.json" \
+              --file-tree-file "${RUNNER_TEMP}/file-tree.txt" \
+              "${POLICY_ARGS[@]}" \
+              --output-file "${RUNNER_TEMP}/builder-prompt.txt"
+
+            write_out "true" "$BEFORE_SHA" ""
+            exit 0
+          fi
+
+          git fetch origin "refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
+          git fetch origin "refs/heads/${HEAD_REF}:refs/remotes/origin/${HEAD_REF}"
+          BEFORE_SHA=$(git rev-parse HEAD)
+
+          git diff --stat "origin/${BASE_REF}...HEAD" > "${RUNNER_TEMP}/diff-stat.txt"
+          git diff "origin/${BASE_REF}...HEAD" > "${RUNNER_TEMP}/pr-diff.txt"
+
+          KIND="review"
+          : > "${RUNNER_TEMP}/ci-failed.log"
+          if [[ "$ACTION" == "followup_ci" ]]; then
+            KIND="ci"
+            RUNS_JSON="${RUNNER_TEMP}/failed-runs.json"
+            gh api "repos/${REPO}/actions/runs?head_sha=${HEAD_SHA}&per_page=30" \
+              | jq --arg wf_name "$WORKFLOW_NAME" '
+                [.workflow_runs[]
+                  | select(.name != "Builder Agent" and .name != "Feenky Builder" and .name != $wf_name and .status == "completed")
+                ]
+                | group_by(.name)
+                | map(sort_by(.created_at) | last)
+                | map(select(.conclusion == "failure" or .conclusion == "timed_out" or .conclusion == "action_required" or .conclusion == "startup_failure"))
+                | map({id, name, conclusion})
+              ' > "$RUNS_JSON" 2>/dev/null || echo '[]' > "$RUNS_JSON"
+
+            : > "${RUNNER_TEMP}/ci-failed-raw.log"
+            while IFS= read -r run_id; do
+              [[ -z "$run_id" ]] && continue
+              RUN_NAME=$(jq -r --argjson id "$run_id" '.[] | select(.id == $id) | .name' "$RUNS_JSON")
+              {
+                echo "=== Workflow: ${RUN_NAME} (run ${run_id}) ==="
+                gh api "repos/${REPO}/actions/runs/${run_id}/jobs" \
+                  --jq '[.jobs[] | select(.conclusion != "success" and .conclusion != "skipped" and .conclusion != "neutral") | "\(.name) (\(.conclusion))"] | join(", ")' 2>/dev/null || true
+                gh run view "$run_id" --log-failed 2>/dev/null || echo "(no failed logs available)"
+                echo ""
+              } >> "${RUNNER_TEMP}/ci-failed-raw.log"
+            done < <(jq -r '.[].id' "$RUNS_JSON")
+
+            if [[ -s "${RUNNER_TEMP}/ci-failed-raw.log" ]]; then
+              tail -c 25000 "${RUNNER_TEMP}/ci-failed-raw.log" > "${RUNNER_TEMP}/ci-failed.log"
+            else
+              echo "(no failed GitHub Actions logs available)" > "${RUNNER_TEMP}/ci-failed.log"
+            fi
+          fi
+
+          python3 "$FEENKY_DIR/scripts/builder_agent.py" build-followup-prompt \
+            --repo "$REPO" \
+            --repo-root "$PWD" \
+            --pr-json "${RUNNER_TEMP}/pr.json" \
+            --kind "$KIND" \
+            --diff-stat-file "${RUNNER_TEMP}/diff-stat.txt" \
+            --diff-file "${RUNNER_TEMP}/pr-diff.txt" \
+            --feedback-json "${RUNNER_TEMP}/selected-feedback.json" \
+            --failed-checks "$FAILED_CHECKS" \
+            --ci-log-file "${RUNNER_TEMP}/ci-failed.log" \
+            "${POLICY_ARGS[@]}" \
+            --output-file "${RUNNER_TEMP}/builder-prompt.txt"
+
+          write_out "true" "$BEFORE_SHA" ""
+
+      - name: Set up repo runtimes via mise (best-effort)
+        if: steps.prepare.outputs.ready == 'true'
+        continue-on-error: true
+        uses: jdx/mise-action@a5ec3d509d64a7ab52a24d42140b1d69468bb72d # v5.7.1
+        env:
+          MISE_RUBY_COMPILE: "false"
+        with:
+          working_directory: work
+
+      - name: Run agy Builder
+        id: agy_build
+        if: steps.prepare.outputs.ready == 'true'
+        continue-on-error: true
+        uses: mhoofman/feenky/actions/run-agy@v1
+        with:
+          prompt-file: ${{ runner.temp }}/builder-prompt.txt
+          model: ${{ inputs.gemini_model || vars.GEMINI_MODEL || 'gemini-4-hydrogen' }}
+          fallback-models: gemini-4-hydrogen,gemini-3.8-flash
+          effort: ${{ inputs.gemini_effort || 'high' }}
+          timeout: ${{ inputs.timeout || '15m' }}
+          allow-edits: "true"
+          working-directory: work
+          gemini-api-key: ${{ secrets.GEMINI_API_KEY }}
+          output-file: ${{ runner.temp }}/agy-build.json
+
+      - name: Validate with control-plane gate, commit, and publish
+        id: apply
+        if: steps.prepare.outputs.ready == 'true'
+        working-directory: work
+        env:
+          GH_TOKEN: ${{ steps.app_token.outputs.token }}
+          BOT_NAME: ${{ steps.app_identity.outputs.bot_login }}
+          BOT_EMAIL: ${{ steps.app_identity.outputs.bot_email }}
+          REPO: ${{ github.repository }}
+          ACTION: ${{ steps.plan.outputs.action }}
+          ISSUE_NUMBER: ${{ steps.plan.outputs.issue_number }}
+          BRANCH_NAME: ${{ steps.plan.outputs.branch_name }}
+          PR_NUMBER: ${{ steps.plan.outputs.pr_number }}
+          BASE_REF: ${{ steps.plan.outputs.base_ref }}
+          HEAD_REF: ${{ steps.plan.outputs.head_ref }}
+          BEFORE_SHA: ${{ steps.prepare.outputs.before_sha }}
+          AGY_STATUS: ${{ steps.agy_build.outputs.status }}
+          AGY_MODEL: ${{ steps.agy_build.outputs.model-used }}
+          AGY_ERROR: ${{ steps.agy_build.outputs.error }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+
+          write_out() {
+            local applied="$1"
+            local esc="${2:-}"
+            local delim="APPLY_${RANDOM}_${RANDOM}_$$"
+            {
+              echo "applied=${applied}"
+              echo "escalate_reason<<${delim}"
+              printf '%s\n' "$esc"
+              echo "$delim"
+            } >> "$GITHUB_OUTPUT"
+          }
+
+          cleanup_and_escalate() {
+            local reason="$1"
+            git reset --hard "$BEFORE_SHA" >/dev/null 2>&1 || true
+            git clean -fd >/dev/null 2>&1 || true
+            write_out "false" "$reason"
+            exit 0
+          }
+
+          if [[ -d .gemini ]] && ! git ls-files --error-unmatch .gemini >/dev/null 2>&1; then
+            rm -rf .gemini
+          fi
+
+          AGY_SUMMARY=""
+          if [[ -s "${RUNNER_TEMP}/agy-build.json" ]]; then
+            AGY_SUMMARY=$(jq -r '.response // empty' "${RUNNER_TEMP}/agy-build.json" 2>/dev/null | head -c 1500 || true)
+          fi
+          printf '%s\n' "$AGY_SUMMARY" > "${RUNNER_TEMP}/agy-summary.txt"
+
+          if [[ "$AGY_STATUS" != "SUCCESS" ]]; then
+            cleanup_and_escalate "Autonomous Builder run failed (agy error: ${AGY_ERROR:-unknown})."
+          fi
+
+          {
+            git diff --name-only "$BEFORE_SHA"
+            git diff --name-only
+            git diff --cached --name-only
+            git ls-files --others --exclude-standard
+          } | sed '/^$/d' | sort -u > "${RUNNER_TEMP}/changed-files.txt"
+
+          if [[ ! -s "${RUNNER_TEMP}/changed-files.txt" ]]; then
+            cleanup_and_escalate "Autonomous Builder made no changes.${AGY_SUMMARY:+ Agent notes: ${AGY_SUMMARY}}"
+          fi
+
+          python3 "$FEENKY_DIR/scripts/control_plane_gate.py" \
+            --changed-files-file "${RUNNER_TEMP}/changed-files.txt" \
+            --output-json "${RUNNER_TEMP}/cp-gate.json"
+          cat "${RUNNER_TEMP}/cp-gate.json"
+
+          GATE_PASSED=$(jq -r '.passed' "${RUNNER_TEMP}/cp-gate.json")
+          if [[ "$GATE_PASSED" != "true" ]]; then
+            GATE_REASONS=$(jq -r '.reasons | join("; ")' "${RUNNER_TEMP}/cp-gate.json")
+            cleanup_and_escalate "Builder changes rejected by control-plane gate: ${GATE_REASONS}"
+          fi
+
+          # Normalize all edits (even if agy created intermediate commits) into a single clean bot commit.
+          git reset --soft "$BEFORE_SHA"
+          git config user.name "$BOT_NAME"
+          git config user.email "$BOT_EMAIL"
+          git add -A
+
+          if [[ "$ACTION" == "implement_issue" ]]; then
+            COMMIT_TITLE=$(python3 "$FEENKY_DIR/scripts/builder_agent.py" format-commit-title --issue-json "${RUNNER_TEMP}/issue.json")
+            git commit -m "$COMMIT_TITLE" -m "Closes #${ISSUE_NUMBER}"
+            git push -u origin "HEAD:refs/heads/${BRANCH_NAME}"
+
+            python3 "$FEENKY_DIR/scripts/builder_agent.py" render-pr-body \
+              --issue-json "${RUNNER_TEMP}/issue.json" \
+              --changed-files-file "${RUNNER_TEMP}/changed-files.txt" \
+              --model-used "$AGY_MODEL" \
+              --agent-summary-file "${RUNNER_TEMP}/agy-summary.txt" \
+              --run-url "$RUN_URL" \
+              --output-file "${RUNNER_TEMP}/pr-body.md"
+
+            CREATED_URL=$(gh pr create -R "$REPO" \
+              --base "$BASE_REF" \
+              --head "$BRANCH_NAME" \
+              --title "$COMMIT_TITLE" \
+              --body-file "${RUNNER_TEMP}/pr-body.md")
+            echo "Opened PR: ${CREATED_URL}"
+
+            gh issue comment "$ISSUE_NUMBER" -R "$REPO" \
+              --body "$(cat <<EOF
+          <!-- feenky:builder-opened issue=${ISSUE_NUMBER} -->
+          Opened PR ${CREATED_URL} on branch \`${BRANCH_NAME}\` (model: \`${AGY_MODEL}\`). CI will validate and Feenky will apply \`feenky:ready\` once green.
+          EOF
+          )"
+
+            {
+              echo "### Feenky Builder"
+              echo ""
+              echo "Opened PR for issue #${ISSUE_NUMBER}: ${CREATED_URL}"
+            } >> "$GITHUB_STEP_SUMMARY"
+
+            write_out "true" ""
+            exit 0
+          fi
+
+          KIND="review"
+          COMMIT_TITLE="fix: address PR #${PR_NUMBER} review feedback"
+          if [[ "$ACTION" == "followup_ci" ]]; then
+            KIND="ci"
+            COMMIT_TITLE="fix: resolve CI failure on PR #${PR_NUMBER}"
+          fi
+
+          git commit -m "$COMMIT_TITLE"
+          NEW_SHA=$(git rev-parse HEAD)
+          git push origin "HEAD:refs/heads/${HEAD_REF}"
+
+          gh pr edit "$PR_NUMBER" -R "$REPO" --remove-label "feenky:ready" 2>/dev/null || true
+
+          CHANGED_LIST=$(sed 's/^/- `/' "${RUNNER_TEMP}/changed-files.txt" | sed 's/$/`/')
+          SUMMARY_BLOCK=""
+          if [[ -n "$AGY_SUMMARY" ]]; then
+            SUMMARY_BLOCK=$'\n\nAgent summary:\n'"${AGY_SUMMARY}"
+          fi
+          gh pr comment "$PR_NUMBER" -R "$REPO" \
+            --body "$(cat <<EOF
+          <!-- feenky:builder-followup kind=${KIND} sha=${NEW_SHA} -->
+          Pushed autonomous follow-up commit \`${NEW_SHA:0:7}\` (\`${KIND}\`, model: \`${AGY_MODEL}\`) to re-trigger CI.
+
+          Modified files:
+          ${CHANGED_LIST}${SUMMARY_BLOCK}
+          EOF
+          )"
+
+          {
+            echo "### Feenky Builder"
+            echo ""
+            echo "Pushed follow-up commit \`${NEW_SHA:0:7}\` to PR #${PR_NUMBER} (\`${KIND}\`)."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          write_out "true" ""
+
+      # -----------------------------------------------------------------------
+      # Branch 4 — Escalate & optional SNS Notification
+      # -----------------------------------------------------------------------
+      - name: Escalate and send optional SNS notification
+        if: >-
+          steps.plan.outputs.dry_run != 'true' &&
+          (
+            steps.plan.outputs.action == 'escalate_pr' ||
+            steps.prepare.outputs.escalate_reason != '' ||
+            steps.apply.outputs.escalate_reason != ''
+          )
+        env:
+          GH_TOKEN: ${{ steps.app_token.outputs.token }}
+          REPO: ${{ github.repository }}
+          ACTION: ${{ steps.plan.outputs.action }}
+          ISSUE_NUMBER: ${{ steps.plan.outputs.issue_number }}
+          ISSUE_URL: ${{ steps.plan.outputs.issue_url }}
+          PR_NUMBER: ${{ steps.plan.outputs.pr_number }}
+          PR_URL: ${{ steps.plan.outputs.pr_url }}
+          REASON_PLAN: ${{ steps.plan.outputs.reason }}
+          REASON_PREP: ${{ steps.prepare.outputs.escalate_reason }}
+          REASON_APPLY: ${{ steps.apply.outputs.escalate_reason }}
+          SNS_TOPIC_ARN: ${{ steps.plan.outputs.sns_topic_arn }}
+          AWS_CREDS_OUTCOME: ${{ steps.aws_creds.outcome }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          REASON="${REASON_PREP:-${REASON_APPLY:-$REASON_PLAN}}"
+          TARGET_LABEL="needs-human"
+
+          if [[ -n "$PR_NUMBER" ]]; then
+            TARGET_KIND="PR"
+            TARGET_NUM="$PR_NUMBER"
+            TARGET_URL="$PR_URL"
+            gh pr edit "$PR_NUMBER" -R "$REPO" --add-label "$TARGET_LABEL"
+            gh pr comment "$PR_NUMBER" -R "$REPO" --body "$(cat <<EOF
+          ### Escalated for human review (\`${TARGET_LABEL}\`)
+
+          - **Action:** \`${ACTION}\`
+          - **Workflow run:** ${RUN_URL}
+
+          **Reason:**
+          ${REASON}
+          EOF
+          )"
+          elif [[ -n "$ISSUE_NUMBER" ]]; then
+            TARGET_KIND="Issue"
+            TARGET_NUM="$ISSUE_NUMBER"
+            TARGET_URL="$ISSUE_URL"
+            gh issue edit "$ISSUE_NUMBER" -R "$REPO" --add-label "$TARGET_LABEL"
+            gh issue comment "$ISSUE_NUMBER" -R "$REPO" --body "$(cat <<EOF
+          ### Escalated for human review (\`${TARGET_LABEL}\`)
+
+          - **Action:** \`${ACTION}\`
+          - **Workflow run:** ${RUN_URL}
+
+          **Reason:**
+          ${REASON}
+          EOF
+          )"
+          else
+            exit 0
+          fi
+
+          if [[ -n "$SNS_TOPIC_ARN" && "$AWS_CREDS_OUTCOME" == "success" ]]; then
+            SUBJECT="[${REPO}] Action needed (${TARGET_LABEL}): ${TARGET_KIND} #${TARGET_NUM}"
+            aws sns publish \
+              --topic-arn "$SNS_TOPIC_ARN" \
+              --subject "${SUBJECT:0:99}" \
+              --message "$(printf '%s Builder escalated %s #%s (%s)\n\n%s: %s\nRun: %s\n\nReason:\n%s' "$REPO" "$TARGET_KIND" "$TARGET_NUM" "$TARGET_LABEL" "$TARGET_KIND" "$TARGET_URL" "$RUN_URL" "$REASON")" \
+              || echo "::warning::Failed to publish SNS escalation notification"
+          fi

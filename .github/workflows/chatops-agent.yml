@@ -1,0 +1,1208 @@
+name: ChatOps Agent
+
+on:
+  workflow_call:
+    inputs:
+      dry_run:
+        description: "Override CHATOPS_DRY_RUN / BUILDER_DRY_RUN repo var ('true' or 'false'; default: 'true')"
+        type: string
+        required: false
+        default: ""
+      allowed_actors:
+        description: "Comma-separated GitHub logins authorized to invoke @feenky (blank uses repository owner)"
+        type: string
+        required: false
+        default: ""
+      max_open_prs:
+        description: "Override BUILDER_MAX_OPEN_PRS repo variable (blank uses repo var or '1')"
+        type: string
+        required: false
+        default: ""
+      max_followup_attempts:
+        description: "Override BUILDER_MAX_FOLLOWUP_ATTEMPTS repo variable (blank uses repo var or '2')"
+        type: string
+        required: false
+        default: ""
+      gemini_model:
+        description: "Override GEMINI_MODEL repo variable (blank uses repo var or 'gemini-4-hydrogen')"
+        type: string
+        required: false
+        default: ""
+      gemini_effort:
+        description: "Optional effort override (blank uses 'medium' for plan, 'high' for implement/fix-ci)"
+        type: string
+        required: false
+        default: ""
+      timeout:
+        description: "Optional per-model agy timeout override (blank uses '10m' for plan, '15m' for implement/fix-ci)"
+        type: string
+        required: false
+        default: ""
+      policy_file:
+        description: "Optional repo-relative markdown policy file injected into prompts"
+        type: string
+        required: false
+        default: ""
+      exclude_check_names:
+        description: "Optional comma-separated extra check/status names to ignore when aggregating PR checks"
+        type: string
+        required: false
+        default: ""
+      app_client_id:
+        description: "Override APP_CLIENT_ID repo variable for the GitHub App"
+        type: string
+        required: false
+        default: ""
+      aws_notify_role_arn:
+        description: "Optional AWS IAM role ARN for OIDC SNS notifications (overrides AWS_NOTIFY_ROLE_ARN var)"
+        type: string
+        required: false
+        default: ""
+      sns_topic_arn:
+        description: "Optional AWS SNS topic ARN for escalation/error notifications (overrides SNS_TOPIC_ARN var)"
+        type: string
+        required: false
+        default: ""
+      aws_region:
+        description: "Optional AWS region for SNS notifications (overrides AWS_REGION var or 'us-east-1')"
+        type: string
+        required: false
+        default: ""
+    secrets:
+      GEMINI_API_KEY:
+        description: "Google AI Studio GEMINI_API_KEY for headless agy"
+        required: true
+      APP_PRIVATE_KEY:
+        description: "GitHub App private key (required for implement/fix-ci; optional for plan)"
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Job 1: Parse command and enforce fail-closed actor gate (zero secrets)
+  # ---------------------------------------------------------------------------
+  parse:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: >-
+      github.event_name == 'issue_comment' &&
+      github.event.action == 'created' &&
+      (
+        contains(github.event.comment.body, '@feenky') ||
+        contains(github.event.comment.body, '@Feenky') ||
+        contains(github.event.comment.body, '@FEENKY')
+      )
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+    outputs:
+      authorized: ${{ steps.gate.outputs.authorized }}
+      matched: ${{ steps.gate.outputs.matched }}
+      valid: ${{ steps.gate.outputs.valid }}
+      command: ${{ steps.gate.outputs.command }}
+      args: ${{ steps.gate.outputs.args }}
+      reason: ${{ steps.gate.outputs.reason }}
+      issue_number: ${{ steps.gate.outputs.issue_number }}
+      comment_id: ${{ steps.gate.outputs.comment_id }}
+      is_pull_request: ${{ steps.gate.outputs.is_pull_request }}
+      dry_run: ${{ steps.gate.outputs.dry_run }}
+      allowed_actors: ${{ steps.gate.outputs.allowed_actors }}
+      max_open_prs: ${{ steps.gate.outputs.max_open_prs }}
+      max_followup_attempts: ${{ steps.gate.outputs.max_followup_attempts }}
+      aws_notify_role_arn: ${{ steps.gate.outputs.aws_notify_role_arn }}
+      sns_topic_arn: ${{ steps.gate.outputs.sns_topic_arn }}
+      aws_region: ${{ steps.gate.outputs.aws_region }}
+
+    steps:
+      - name: Fetch Feenky scripts
+        env:
+          WORKFLOW_REPO: ${{ job.workflow_repository }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          FEENKY_DIR="${RUNNER_TEMP}/feenky"
+          rm -rf "$FEENKY_DIR"
+          git init -q "$FEENKY_DIR"
+          git -C "$FEENKY_DIR" fetch -q --depth 1 "https://github.com/${WORKFLOW_REPO}.git" "$WORKFLOW_SHA"
+          git -C "$FEENKY_DIR" checkout -q FETCH_HEAD
+          echo "FEENKY_DIR=${FEENKY_DIR}" >> "$GITHUB_ENV"
+
+      - name: Parse @feenky command and authorize actor
+        id: gate
+        env:
+          COMMENT_BODY: ${{ github.event.comment.body }}
+          COMMENT_ID: ${{ github.event.comment.id }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          IS_PR: ${{ github.event.issue.pull_request != null }}
+          ACTOR: ${{ github.event.comment.user.login }}
+          ACTOR_TYPE: ${{ github.event.comment.user.type || '' }}
+          AUTHOR_ASSOCIATION: ${{ github.event.comment.author_association || '' }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          REPO_VISIBILITY: ${{ github.event.repository.visibility || '' }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          INPUT_ALLOWED_ACTORS: ${{ inputs.allowed_actors }}
+          INPUT_MAX_OPEN_PRS: ${{ inputs.max_open_prs }}
+          INPUT_MAX_FOLLOWUP_ATTEMPTS: ${{ inputs.max_followup_attempts }}
+          INPUT_AWS_NOTIFY_ROLE_ARN: ${{ inputs.aws_notify_role_arn }}
+          INPUT_SNS_TOPIC_ARN: ${{ inputs.sns_topic_arn }}
+          INPUT_AWS_REGION: ${{ inputs.aws_region }}
+          VAR_CHATOPS_DRY_RUN: ${{ vars.CHATOPS_DRY_RUN || '' }}
+          VAR_BUILDER_DRY_RUN: ${{ vars.BUILDER_DRY_RUN || 'true' }}
+          VAR_ALLOWED_ACTORS: ${{ vars.FEENKY_ALLOWED_ACTORS || '' }}
+          VAR_MAX_OPEN_PRS: ${{ vars.BUILDER_MAX_OPEN_PRS || '1' }}
+          VAR_MAX_FOLLOWUP_ATTEMPTS: ${{ vars.BUILDER_MAX_FOLLOWUP_ATTEMPTS || '2' }}
+          VAR_AWS_NOTIFY_ROLE_ARN: ${{ vars.AWS_NOTIFY_ROLE_ARN || '' }}
+          VAR_SNS_TOPIC_ARN: ${{ vars.SNS_TOPIC_ARN || '' }}
+          VAR_AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
+        run: |
+          set -euo pipefail
+
+          DRY_RUN="${INPUT_DRY_RUN:-${VAR_CHATOPS_DRY_RUN:-$VAR_BUILDER_DRY_RUN}}"
+          [[ -z "$DRY_RUN" ]] && DRY_RUN="true"
+
+          ALLOWED_ACTORS="${INPUT_ALLOWED_ACTORS:-$VAR_ALLOWED_ACTORS}"
+
+          MAX_OPEN_PRS="${INPUT_MAX_OPEN_PRS:-$VAR_MAX_OPEN_PRS}"
+          [[ -z "$MAX_OPEN_PRS" ]] && MAX_OPEN_PRS="1"
+
+          MAX_FOLLOWUP_ATTEMPTS="${INPUT_MAX_FOLLOWUP_ATTEMPTS:-$VAR_MAX_FOLLOWUP_ATTEMPTS}"
+          [[ -z "$MAX_FOLLOWUP_ATTEMPTS" ]] && MAX_FOLLOWUP_ATTEMPTS="2"
+
+          AWS_NOTIFY_ROLE_ARN="${INPUT_AWS_NOTIFY_ROLE_ARN:-$VAR_AWS_NOTIFY_ROLE_ARN}"
+          SNS_TOPIC_ARN="${INPUT_SNS_TOPIC_ARN:-$VAR_SNS_TOPIC_ARN}"
+          AWS_REGION="${INPUT_AWS_REGION:-$VAR_AWS_REGION}"
+          [[ -z "$AWS_REGION" ]] && AWS_REGION="us-east-1"
+
+          printf '%s' "$COMMENT_BODY" > "${RUNNER_TEMP}/comment-body.txt"
+          python3 "$FEENKY_DIR/scripts/chatops_parser.py" \
+            --body-file "${RUNNER_TEMP}/comment-body.txt" \
+            --is-pull-request "$IS_PR" \
+            --output-json "${RUNNER_TEMP}/chatops-parse.json"
+          cat "${RUNNER_TEMP}/chatops-parse.json"
+
+          ACTOR_ARGS=(--repo-owner "$REPO_OWNER")
+          if [[ -n "$ALLOWED_ACTORS" ]]; then
+            ACTOR_ARGS+=(--allowed-actor "$ALLOWED_ACTORS")
+          fi
+          python3 "$FEENKY_DIR/scripts/actor_gate.py" \
+            --actor "$ACTOR" \
+            --actor-type "$ACTOR_TYPE" \
+            --author-association "$AUTHOR_ASSOCIATION" \
+            --repo-visibility "$REPO_VISIBILITY" \
+            "${ACTOR_ARGS[@]}" \
+            --output-json "${RUNNER_TEMP}/actor-gate.json"
+          cat "${RUNNER_TEMP}/actor-gate.json"
+
+          AUTHORIZED=$(jq -r '.allowed' "${RUNNER_TEMP}/actor-gate.json")
+          MATCHED=$(jq -r '.matched' "${RUNNER_TEMP}/chatops-parse.json")
+          VALID=$(jq -r '.valid' "${RUNNER_TEMP}/chatops-parse.json")
+          COMMAND=$(jq -r '.command // ""' "${RUNNER_TEMP}/chatops-parse.json")
+          ARGS_TEXT=$(jq -r '.args // ""' "${RUNNER_TEMP}/chatops-parse.json")
+          REASON=$(jq -r '.reason // ""' "${RUNNER_TEMP}/chatops-parse.json")
+
+          if [[ "$AUTHORIZED" != "true" ]]; then
+            echo "Actor '${ACTOR}' is not authorized to invoke @feenky; ignoring comment silently."
+          fi
+
+          DELIM="CHATOPS_${RANDOM}_${RANDOM}_$$"
+          {
+            echo "authorized=${AUTHORIZED}"
+            echo "matched=${MATCHED}"
+            echo "valid=${VALID}"
+            echo "command=${COMMAND}"
+            echo "issue_number=${ISSUE_NUMBER}"
+            echo "comment_id=${COMMENT_ID}"
+            echo "is_pull_request=${IS_PR}"
+            echo "dry_run=${DRY_RUN}"
+            echo "allowed_actors=${ALLOWED_ACTORS}"
+            echo "max_open_prs=${MAX_OPEN_PRS}"
+            echo "max_followup_attempts=${MAX_FOLLOWUP_ATTEMPTS}"
+            echo "aws_notify_role_arn=${AWS_NOTIFY_ROLE_ARN}"
+            echo "sns_topic_arn=${SNS_TOPIC_ARN}"
+            echo "aws_region=${AWS_REGION}"
+            echo "args<<${DELIM}"
+            printf '%s\n' "$ARGS_TEXT"
+            echo "$DELIM"
+            echo "reason<<${DELIM}"
+            printf '%s\n' "$REASON"
+            echo "$DELIM"
+          } >> "$GITHUB_OUTPUT"
+
+  # ---------------------------------------------------------------------------
+  # Job 2: Reply with usage error for authorized invalid commands
+  # ---------------------------------------------------------------------------
+  usage_error:
+    needs: parse
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: >-
+      needs.parse.outputs.authorized == 'true' &&
+      needs.parse.outputs.matched == 'true' &&
+      needs.parse.outputs.valid != 'true'
+    permissions:
+      issues: write
+      pull-requests: write
+    steps:
+      - name: Post usage reply
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          ISSUE_NUMBER: ${{ needs.parse.outputs.issue_number }}
+          REASON: ${{ needs.parse.outputs.reason }}
+        run: |
+          set -euo pipefail
+          BODY=$(cat <<EOF
+          Unable to run command: ${REASON}
+
+          Available commands:
+          - \`@feenky plan\` (issues, read-only)
+          - \`@feenky implement\` (issues, Tier 1 PR)
+          - \`@feenky fix-ci\` (pull requests, bounded CI fix)
+          EOF
+          )
+          gh issue comment "$ISSUE_NUMBER" -R "$REPO" --body "$BODY"
+
+  # ---------------------------------------------------------------------------
+  # Job 3: Tier 0 read-only `@feenky plan`
+  # ---------------------------------------------------------------------------
+  plan:
+    needs: parse
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    if: >-
+      needs.parse.outputs.authorized == 'true' &&
+      needs.parse.outputs.valid == 'true' &&
+      needs.parse.outputs.command == 'plan'
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Fetch Feenky scripts and schemas
+        env:
+          WORKFLOW_REPO: ${{ job.workflow_repository }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          FEENKY_DIR="${RUNNER_TEMP}/feenky"
+          rm -rf "$FEENKY_DIR"
+          git init -q "$FEENKY_DIR"
+          git -C "$FEENKY_DIR" fetch -q --depth 1 "https://github.com/${WORKFLOW_REPO}.git" "$WORKFLOW_SHA"
+          git -C "$FEENKY_DIR" checkout -q FETCH_HEAD
+          echo "FEENKY_DIR=${FEENKY_DIR}" >> "$GITHUB_ENV"
+
+      - name: Checkout target repository default branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 1
+
+      - name: Mint GitHub App token (optional)
+        id: app_token
+        if: (inputs.app_client_id || vars.APP_CLIENT_ID) != ''
+        continue-on-error: true
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ inputs.app_client_id || vars.APP_CLIENT_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          permission-contents: read
+          permission-issues: write
+
+      - name: Acknowledge comment and build read-only plan prompt
+        env:
+          GH_TOKEN: ${{ steps.app_token.outputs.token || github.token }}
+          REPO: ${{ github.repository }}
+          ISSUE_NUMBER: ${{ needs.parse.outputs.issue_number }}
+          COMMENT_ID: ${{ needs.parse.outputs.comment_id }}
+          EXTRA_ARGS: ${{ needs.parse.outputs.args }}
+          POLICY_FILE: ${{ inputs.policy_file }}
+        run: |
+          set -euo pipefail
+          gh api -X POST "repos/${REPO}/issues/comments/${COMMENT_ID}/reactions" \
+            -f content=eyes >/dev/null 2>&1 || true
+
+          gh api "repos/${REPO}/issues/${ISSUE_NUMBER}" > "${RUNNER_TEMP}/issue.json"
+          gh api --paginate "repos/${REPO}/issues/${ISSUE_NUMBER}/comments?per_page=100" \
+            --jq '.' | jq -s 'add // []' > "${RUNNER_TEMP}/issue-comments.json"
+          git ls-files > "${RUNNER_TEMP}/file-tree.txt"
+
+          POLICY_ARGS=()
+          if [[ -n "$POLICY_FILE" ]]; then
+            POLICY_ARGS+=(--policy-file "$POLICY_FILE")
+          fi
+
+          python3 "$FEENKY_DIR/scripts/builder_agent.py" build-plan-prompt \
+            --repo "$REPO" \
+            --repo-root "$PWD" \
+            --issue-json "${RUNNER_TEMP}/issue.json" \
+            --comments-json "${RUNNER_TEMP}/issue-comments.json" \
+            --file-tree-file "${RUNNER_TEMP}/file-tree.txt" \
+            --extra-instructions "$EXTRA_ARGS" \
+            "${POLICY_ARGS[@]}" \
+            --output-file "${RUNNER_TEMP}/plan-prompt.txt"
+
+      - name: Run read-only agy plan
+        id: agy_plan
+        uses: mhoofman/feenky/actions/run-agy@v1
+        with:
+          prompt-file: ${{ runner.temp }}/plan-prompt.txt
+          model: ${{ inputs.gemini_model || vars.GEMINI_MODEL || 'gemini-4-hydrogen' }}
+          fallback-models: gemini-4-hydrogen,gemini-3.8-flash
+          effort: ${{ inputs.gemini_effort || 'medium' }}
+          timeout: ${{ inputs.timeout || '10m' }}
+          allow-edits: "false"
+          json-schema-file: ${{ runner.temp }}/feenky/schemas/chatops-plan.schema.json
+          gemini-api-key: ${{ secrets.GEMINI_API_KEY }}
+          output-file: ${{ runner.temp }}/agy-plan.json
+
+      - name: Render and post plan comment
+        env:
+          GH_TOKEN: ${{ steps.app_token.outputs.token || github.token }}
+          REPO: ${{ github.repository }}
+          ISSUE_NUMBER: ${{ needs.parse.outputs.issue_number }}
+          DRY_RUN: ${{ needs.parse.outputs.dry_run }}
+          AGY_MODEL: ${{ steps.agy_plan.outputs.model-used }}
+          STRUCTURED_JSON: ${{ steps.agy_plan.outputs.structured-output }}
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$STRUCTURED_JSON" > "${RUNNER_TEMP}/plan-structured.json"
+          python3 "$FEENKY_DIR/scripts/builder_agent.py" render-plan-comment \
+            --structured-json "${RUNNER_TEMP}/plan-structured.json" \
+            --issue-number "$ISSUE_NUMBER" \
+            --model-used "$AGY_MODEL" \
+            --dry-run "$DRY_RUN" \
+            --output-file "${RUNNER_TEMP}/plan-comment.md"
+          gh issue comment "$ISSUE_NUMBER" -R "$REPO" --body-file "${RUNNER_TEMP}/plan-comment.md"
+
+  # ---------------------------------------------------------------------------
+  # Job 4: Tier 1 `@feenky implement`
+  # ---------------------------------------------------------------------------
+  implement:
+    needs: parse
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    concurrency:
+      group: feenky-builder
+      cancel-in-progress: false
+    if: >-
+      needs.parse.outputs.authorized == 'true' &&
+      needs.parse.outputs.valid == 'true' &&
+      needs.parse.outputs.command == 'implement'
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+      issues: read
+      pull-requests: read
+      id-token: write
+    steps:
+      - name: Fetch Feenky scripts and schemas
+        env:
+          WORKFLOW_REPO: ${{ job.workflow_repository }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          FEENKY_DIR="${RUNNER_TEMP}/feenky"
+          rm -rf "$FEENKY_DIR"
+          git init -q "$FEENKY_DIR"
+          git -C "$FEENKY_DIR" fetch -q --depth 1 "https://github.com/${WORKFLOW_REPO}.git" "$WORKFLOW_SHA"
+          git -C "$FEENKY_DIR" checkout -q FETCH_HEAD
+          echo "FEENKY_DIR=${FEENKY_DIR}" >> "$GITHUB_ENV"
+
+      - name: Checkout trusted default branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 1
+
+      - name: Configure AWS credentials for optional SNS notifications
+        id: aws_creds
+        if: needs.parse.outputs.aws_notify_role_arn != '' && needs.parse.outputs.sns_topic_arn != ''
+        continue-on-error: true
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ needs.parse.outputs.aws_notify_role_arn }}
+          aws-region: ${{ needs.parse.outputs.aws_region }}
+
+      - name: Mint GitHub App token
+        id: app_token
+        continue-on-error: true
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ inputs.app_client_id || vars.APP_CLIENT_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-issues: write
+
+      - name: Verify GitHub App token and resolve bot identity
+        id: app_identity
+        env:
+          APP_TOKEN: ${{ steps.app_token.outputs.token }}
+          APP_SLUG: ${{ steps.app_token.outputs.app-slug }}
+          APP_TOKEN_OUTCOME: ${{ steps.app_token.outcome }}
+        run: |
+          set -euo pipefail
+          if [[ "$APP_TOKEN_OUTCOME" != "success" || -z "$APP_TOKEN" || -z "$APP_SLUG" ]]; then
+            echo "::error::GitHub App token is required for @feenky implement (outcome=${APP_TOKEN_OUTCOME})"
+            exit 1
+          fi
+          BOT_LOGIN="${APP_SLUG}[bot]"
+          BOT_USER_ID=$(GH_TOKEN="$APP_TOKEN" gh api "/users/${BOT_LOGIN}" --jq '.id' 2>/dev/null || true)
+          if [[ -z "$BOT_USER_ID" || ! "$BOT_USER_ID" =~ ^[0-9]+$ ]]; then
+            echo "::error::Failed to resolve numeric user ID for ${BOT_LOGIN}"
+            exit 1
+          fi
+          BOT_EMAIL="${BOT_USER_ID}+${BOT_LOGIN}@users.noreply.github.com"
+          {
+            echo "bot_login=${BOT_LOGIN}"
+            echo "bot_email=${BOT_EMAIL}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Check WIP cap and existing PRs
+        id: preflight
+        env:
+          GH_TOKEN: ${{ steps.app_token.outputs.token }}
+          REPO: ${{ github.repository }}
+          ISSUE_NUMBER: ${{ needs.parse.outputs.issue_number }}
+          COMMENT_ID: ${{ needs.parse.outputs.comment_id }}
+          MAX_OPEN_PRS: ${{ needs.parse.outputs.max_open_prs }}
+          DRY_RUN: ${{ needs.parse.outputs.dry_run }}
+        run: |
+          set -euo pipefail
+          gh api -X POST "repos/${REPO}/issues/comments/${COMMENT_ID}/reactions" \
+            -f content=eyes >/dev/null 2>&1 || true
+
+          gh api --paginate "repos/${REPO}/pulls?state=open&per_page=100" \
+            --jq '.' | jq -s 'add // []' > "${RUNNER_TEMP}/open-prs.json"
+          gh api "repos/${REPO}/issues/${ISSUE_NUMBER}" > "${RUNNER_TEMP}/issue.json"
+          ISSUE_URL=$(jq -r '.html_url // ""' "${RUNNER_TEMP}/issue.json")
+          BRANCH_NAME="feenky/issue-${ISSUE_NUMBER}"
+
+          python3 "$FEENKY_DIR/scripts/wip_gate.py" \
+            --prs-json "${RUNNER_TEMP}/open-prs.json" \
+            --max-open-prs "$MAX_OPEN_PRS" \
+            --output-json "${RUNNER_TEMP}/wip-gate.json"
+          cat "${RUNNER_TEMP}/wip-gate.json"
+          WIP_ALLOWED=$(jq -r '.allowed' "${RUNNER_TEMP}/wip-gate.json")
+          if [[ "$WIP_ALLOWED" != "true" ]]; then
+            WIP_REASON=$(jq -r '.reasons | join("; ")' "${RUNNER_TEMP}/wip-gate.json")
+            gh issue comment "$ISSUE_NUMBER" -R "$REPO" \
+              --body "Skipping \`@feenky implement\`: ${WIP_REASON}."
+            echo "proceed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          jq -s '.' "${RUNNER_TEMP}/issue.json" > "${RUNNER_TEMP}/single-issue.json"
+          python3 "$FEENKY_DIR/scripts/builder_agent.py" select-approved-issue \
+            --issues-json "${RUNNER_TEMP}/single-issue.json" \
+            --open-prs-json "${RUNNER_TEMP}/open-prs.json" \
+            --target-issue-number "$ISSUE_NUMBER" \
+            --skip-label-event-check \
+            --output-json "${RUNNER_TEMP}/selected-issue.json"
+          SELECTED_NUM=$(jq -r '.issue_number // empty' "${RUNNER_TEMP}/selected-issue.json")
+          if [[ -z "$SELECTED_NUM" ]]; then
+            SKIP_REASON=$(jq -r '.skipped[0].reason // "Issue already has an open PR or carries an escalation label"' "${RUNNER_TEMP}/selected-issue.json")
+            gh issue comment "$ISSUE_NUMBER" -R "$REPO" \
+              --body "Skipping \`@feenky implement\`: ${SKIP_REASON}."
+            echo "proceed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [[ "$DRY_RUN" == "true" ]]; then
+            gh issue comment "$ISSUE_NUMBER" -R "$REPO" \
+              --body "[DRY RUN] \`@feenky implement\` would create branch \`${BRANCH_NAME}\`, run headless \`agy\` (control-plane protected), and open a PR linking \`Closes #${ISSUE_NUMBER}\`."
+            echo "proceed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          {
+            echo "proceed=true"
+            echo "branch_name=${BRANCH_NAME}"
+            echo "issue_url=${ISSUE_URL}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Checkout repository working copy
+        if: steps.preflight.outputs.proceed == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: work
+          fetch-depth: 0
+          token: ${{ steps.app_token.outputs.token }}
+
+      - name: Create branch and build implementation prompt
+        id: prepare
+        if: steps.preflight.outputs.proceed == 'true'
+        working-directory: work
+        env:
+          GH_TOKEN: ${{ steps.app_token.outputs.token }}
+          REPO: ${{ github.repository }}
+          ISSUE_NUMBER: ${{ needs.parse.outputs.issue_number }}
+          BRANCH_NAME: ${{ steps.preflight.outputs.branch_name }}
+          EXTRA_ARGS: ${{ needs.parse.outputs.args }}
+          POLICY_FILE: ${{ inputs.policy_file }}
+        run: |
+          set -euo pipefail
+          EXISTING_BRANCH=$(git ls-remote --heads origin "refs/heads/${BRANCH_NAME}" || true)
+          if [[ -n "$EXISTING_BRANCH" ]]; then
+            {
+              echo "ready=false"
+              echo "escalate_reason=Remote branch '${BRANCH_NAME}' already exists unexpectedly; refusing to overwrite."
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          git checkout -b "$BRANCH_NAME"
+          BEFORE_SHA=$(git rev-parse HEAD)
+
+          gh api --paginate "repos/${REPO}/issues/${ISSUE_NUMBER}/comments?per_page=100" \
+            --jq '.' | jq -s 'add // []' > "${RUNNER_TEMP}/issue-comments.json"
+          git ls-files > "${RUNNER_TEMP}/file-tree.txt"
+
+          POLICY_ARGS=()
+          if [[ -n "$POLICY_FILE" ]]; then
+            POLICY_ARGS+=(--policy-file "$POLICY_FILE")
+          fi
+
+          python3 "$FEENKY_DIR/scripts/builder_agent.py" build-implement-prompt \
+            --repo "$REPO" \
+            --repo-root "$PWD" \
+            --issue-json "${RUNNER_TEMP}/issue.json" \
+            --comments-json "${RUNNER_TEMP}/issue-comments.json" \
+            --file-tree-file "${RUNNER_TEMP}/file-tree.txt" \
+            --extra-instructions "$EXTRA_ARGS" \
+            "${POLICY_ARGS[@]}" \
+            --output-file "${RUNNER_TEMP}/implement-prompt.txt"
+
+          {
+            echo "ready=true"
+            echo "before_sha=${BEFORE_SHA}"
+            echo "escalate_reason="
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Set up repo runtimes via mise (best-effort)
+        if: steps.prepare.outputs.ready == 'true'
+        continue-on-error: true
+        uses: jdx/mise-action@a5ec3d509d64a7ab52a24d42140b1d69468bb72d # v5.7.1
+        env:
+          MISE_RUBY_COMPILE: "false"
+        with:
+          working_directory: work
+
+      - name: Run agy implement
+        id: agy_impl
+        if: steps.prepare.outputs.ready == 'true'
+        continue-on-error: true
+        uses: mhoofman/feenky/actions/run-agy@v1
+        with:
+          prompt-file: ${{ runner.temp }}/implement-prompt.txt
+          model: ${{ inputs.gemini_model || vars.GEMINI_MODEL || 'gemini-4-hydrogen' }}
+          fallback-models: gemini-4-hydrogen,gemini-3.8-flash
+          effort: ${{ inputs.gemini_effort || 'high' }}
+          timeout: ${{ inputs.timeout || '15m' }}
+          allow-edits: "true"
+          working-directory: work
+          gemini-api-key: ${{ secrets.GEMINI_API_KEY }}
+          output-file: ${{ runner.temp }}/agy-implement.json
+
+      - name: Validate with control-plane gate, commit, and open PR
+        id: apply
+        if: steps.prepare.outputs.ready == 'true'
+        working-directory: work
+        env:
+          GH_TOKEN: ${{ steps.app_token.outputs.token }}
+          BOT_NAME: ${{ steps.app_identity.outputs.bot_login }}
+          BOT_EMAIL: ${{ steps.app_identity.outputs.bot_email }}
+          REPO: ${{ github.repository }}
+          BASE_REF: ${{ github.event.repository.default_branch }}
+          ISSUE_NUMBER: ${{ needs.parse.outputs.issue_number }}
+          BRANCH_NAME: ${{ steps.preflight.outputs.branch_name }}
+          BEFORE_SHA: ${{ steps.prepare.outputs.before_sha }}
+          AGY_STATUS: ${{ steps.agy_impl.outputs.status }}
+          AGY_MODEL: ${{ steps.agy_impl.outputs.model-used }}
+          AGY_ERROR: ${{ steps.agy_impl.outputs.error }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+
+          cleanup_and_escalate() {
+            local reason="$1"
+            local delim="IMPL_ESC_${RANDOM}_${RANDOM}_$$"
+            git reset --hard "$BEFORE_SHA" >/dev/null 2>&1 || true
+            git clean -fd >/dev/null 2>&1 || true
+            {
+              echo "applied=false"
+              echo "escalate_reason<<${delim}"
+              printf '%s\n' "$reason"
+              echo "$delim"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+
+          if [[ -d .gemini ]] && ! git ls-files --error-unmatch .gemini >/dev/null 2>&1; then
+            rm -rf .gemini
+          fi
+
+          AGY_SUMMARY=""
+          if [[ -s "${RUNNER_TEMP}/agy-implement.json" ]]; then
+            AGY_SUMMARY=$(jq -r '.response // empty' "${RUNNER_TEMP}/agy-implement.json" 2>/dev/null | head -c 1500 || true)
+          fi
+          printf '%s\n' "$AGY_SUMMARY" > "${RUNNER_TEMP}/agy-summary.txt"
+
+          if [[ "$AGY_STATUS" != "SUCCESS" ]]; then
+            cleanup_and_escalate "Autonomous implementation failed (agy error: ${AGY_ERROR:-unknown})."
+          fi
+
+          {
+            git diff --name-only "$BEFORE_SHA"
+            git diff --name-only
+            git diff --cached --name-only
+            git ls-files --others --exclude-standard
+          } | sed '/^$/d' | sort -u > "${RUNNER_TEMP}/changed-files.txt"
+
+          if [[ ! -s "${RUNNER_TEMP}/changed-files.txt" ]]; then
+            cleanup_and_escalate "Autonomous implementation made no changes.${AGY_SUMMARY:+ Agent notes: ${AGY_SUMMARY}}"
+          fi
+
+          python3 "$FEENKY_DIR/scripts/control_plane_gate.py" \
+            --changed-files-file "${RUNNER_TEMP}/changed-files.txt" \
+            --output-json "${RUNNER_TEMP}/cp-gate.json"
+          cat "${RUNNER_TEMP}/cp-gate.json"
+
+          GATE_PASSED=$(jq -r '.passed' "${RUNNER_TEMP}/cp-gate.json")
+          if [[ "$GATE_PASSED" != "true" ]]; then
+            GATE_REASONS=$(jq -r '.reasons | join("; ")' "${RUNNER_TEMP}/cp-gate.json")
+            cleanup_and_escalate "Implementation changes rejected by control-plane gate: ${GATE_REASONS}"
+          fi
+
+          git reset --soft "$BEFORE_SHA"
+          git config user.name "$BOT_NAME"
+          git config user.email "$BOT_EMAIL"
+          git add -A
+
+          COMMIT_TITLE=$(python3 "$FEENKY_DIR/scripts/builder_agent.py" format-commit-title --issue-json "${RUNNER_TEMP}/issue.json")
+          git commit -m "$COMMIT_TITLE" -m "Closes #${ISSUE_NUMBER}"
+          git push -u origin "HEAD:refs/heads/${BRANCH_NAME}"
+
+          python3 "$FEENKY_DIR/scripts/builder_agent.py" render-pr-body \
+            --issue-json "${RUNNER_TEMP}/issue.json" \
+            --changed-files-file "${RUNNER_TEMP}/changed-files.txt" \
+            --model-used "$AGY_MODEL" \
+            --agent-summary-file "${RUNNER_TEMP}/agy-summary.txt" \
+            --run-url "$RUN_URL" \
+            --output-file "${RUNNER_TEMP}/pr-body.md"
+
+          CREATED_URL=$(gh pr create -R "$REPO" \
+            --base "$BASE_REF" \
+            --head "$BRANCH_NAME" \
+            --title "$COMMIT_TITLE" \
+            --body-file "${RUNNER_TEMP}/pr-body.md")
+
+          gh label create "feenky:ready" -R "$REPO" --color "1d76db" --description "Feenky PR with passing CI, ready for human review" --force >/dev/null 2>&1 || true
+          gh issue comment "$ISSUE_NUMBER" -R "$REPO" \
+            --body "$(cat <<EOF
+          <!-- feenky:builder-opened issue=${ISSUE_NUMBER} -->
+          Opened PR ${CREATED_URL} on branch \`${BRANCH_NAME}\` (model: \`${AGY_MODEL}\`). CI will validate and Feenky will apply \`feenky:ready\` once green.
+          EOF
+          )"
+
+          {
+            echo "applied=true"
+            echo "escalate_reason="
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Escalate issue and send optional SNS notification
+        if: >-
+          steps.preflight.outputs.proceed == 'true' &&
+          (steps.prepare.outputs.escalate_reason != '' || steps.apply.outputs.escalate_reason != '')
+        env:
+          GH_TOKEN: ${{ steps.app_token.outputs.token }}
+          REPO: ${{ github.repository }}
+          ISSUE_NUMBER: ${{ needs.parse.outputs.issue_number }}
+          ISSUE_URL: ${{ steps.preflight.outputs.issue_url }}
+          REASON_PREP: ${{ steps.prepare.outputs.escalate_reason }}
+          REASON_APPLY: ${{ steps.apply.outputs.escalate_reason }}
+          SNS_TOPIC_ARN: ${{ needs.parse.outputs.sns_topic_arn }}
+          AWS_CREDS_OUTCOME: ${{ steps.aws_creds.outcome }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          REASON="${REASON_PREP:-$REASON_APPLY}"
+          gh label create "needs-human" -R "$REPO" --color "fbca04" --description "Escalated for human judgment or intervention" --force >/dev/null 2>&1 || true
+          gh issue edit "$ISSUE_NUMBER" -R "$REPO" --add-label "needs-human"
+          gh issue comment "$ISSUE_NUMBER" -R "$REPO" --body "$(cat <<EOF
+          ### Escalated for human review (\`needs-human\`)
+
+          - **Command:** \`@feenky implement\`
+          - **Workflow run:** ${RUN_URL}
+
+          **Reason:**
+          ${REASON}
+          EOF
+          )"
+
+          if [[ -n "$SNS_TOPIC_ARN" && "$AWS_CREDS_OUTCOME" == "success" ]]; then
+            SUBJECT="[${REPO}] Action needed (needs-human): Issue #${ISSUE_NUMBER}"
+            aws sns publish \
+              --topic-arn "$SNS_TOPIC_ARN" \
+              --subject "${SUBJECT:0:99}" \
+              --message "$(printf '%s @feenky implement escalated Issue #%s (needs-human)\n\nIssue: %s\nRun: %s\n\nReason:\n%s' "$REPO" "$ISSUE_NUMBER" "$ISSUE_URL" "$RUN_URL" "$REASON")" \
+              || echo "::warning::Failed to publish SNS escalation notification"
+          fi
+
+  # ---------------------------------------------------------------------------
+  # Job 5: Tier 1 `@feenky fix-ci`
+  # ---------------------------------------------------------------------------
+  fix_ci:
+    needs: parse
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    concurrency:
+      group: feenky-builder
+      cancel-in-progress: false
+    if: >-
+      needs.parse.outputs.authorized == 'true' &&
+      needs.parse.outputs.valid == 'true' &&
+      needs.parse.outputs.command == 'fix-ci'
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+      issues: read
+      pull-requests: read
+      id-token: write
+    steps:
+      - name: Fetch Feenky scripts and schemas
+        env:
+          WORKFLOW_REPO: ${{ job.workflow_repository }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          FEENKY_DIR="${RUNNER_TEMP}/feenky"
+          rm -rf "$FEENKY_DIR"
+          git init -q "$FEENKY_DIR"
+          git -C "$FEENKY_DIR" fetch -q --depth 1 "https://github.com/${WORKFLOW_REPO}.git" "$WORKFLOW_SHA"
+          git -C "$FEENKY_DIR" checkout -q FETCH_HEAD
+          echo "FEENKY_DIR=${FEENKY_DIR}" >> "$GITHUB_ENV"
+
+      - name: Checkout trusted default branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 1
+
+      - name: Configure AWS credentials for optional SNS notifications
+        id: aws_creds
+        if: needs.parse.outputs.aws_notify_role_arn != '' && needs.parse.outputs.sns_topic_arn != ''
+        continue-on-error: true
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ needs.parse.outputs.aws_notify_role_arn }}
+          aws-region: ${{ needs.parse.outputs.aws_region }}
+
+      - name: Mint GitHub App token
+        id: app_token
+        continue-on-error: true
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ inputs.app_client_id || vars.APP_CLIENT_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-issues: write
+
+      - name: Verify GitHub App token and resolve bot identity
+        id: app_identity
+        env:
+          APP_TOKEN: ${{ steps.app_token.outputs.token }}
+          APP_SLUG: ${{ steps.app_token.outputs.app-slug }}
+          APP_TOKEN_OUTCOME: ${{ steps.app_token.outcome }}
+        run: |
+          set -euo pipefail
+          if [[ "$APP_TOKEN_OUTCOME" != "success" || -z "$APP_TOKEN" || -z "$APP_SLUG" ]]; then
+            echo "::error::GitHub App token is required for @feenky fix-ci (outcome=${APP_TOKEN_OUTCOME})"
+            exit 1
+          fi
+          BOT_LOGIN="${APP_SLUG}[bot]"
+          BOT_USER_ID=$(GH_TOKEN="$APP_TOKEN" gh api "/users/${BOT_LOGIN}" --jq '.id' 2>/dev/null || true)
+          if [[ -z "$BOT_USER_ID" || ! "$BOT_USER_ID" =~ ^[0-9]+$ ]]; then
+            echo "::error::Failed to resolve numeric user ID for ${BOT_LOGIN}"
+            exit 1
+          fi
+          BOT_EMAIL="${BOT_USER_ID}+${BOT_LOGIN}@users.noreply.github.com"
+          {
+            echo "bot_login=${BOT_LOGIN}"
+            echo "bot_email=${BOT_EMAIL}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Validate PR state, checks, and retry budget
+        id: preflight
+        env:
+          GH_TOKEN: ${{ steps.app_token.outputs.token }}
+          WORKFLOW_NAME: ${{ github.workflow }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ needs.parse.outputs.issue_number }}
+          COMMENT_ID: ${{ needs.parse.outputs.comment_id }}
+          MAX_FOLLOWUP_ATTEMPTS: ${{ needs.parse.outputs.max_followup_attempts }}
+          DRY_RUN: ${{ needs.parse.outputs.dry_run }}
+          INPUT_EXCLUDE_CHECK_NAMES: ${{ inputs.exclude_check_names }}
+        run: |
+          set -euo pipefail
+          gh api -X POST "repos/${REPO}/issues/comments/${COMMENT_ID}/reactions" \
+            -f content=eyes >/dev/null 2>&1 || true
+
+          gh api "repos/${REPO}/pulls/${PR_NUMBER}" > "${RUNNER_TEMP}/pr.json"
+          PR_STATE=$(jq -r '.state // empty' "${RUNNER_TEMP}/pr.json")
+          HEAD_REPO=$(jq -r '.head.repo.full_name // empty' "${RUNNER_TEMP}/pr.json")
+          HEAD_REF=$(jq -r '.head.ref // empty' "${RUNNER_TEMP}/pr.json")
+          BASE_REF=$(jq -r '.base.ref // empty' "${RUNNER_TEMP}/pr.json")
+          HEAD_SHA=$(jq -r '.head.sha // empty' "${RUNNER_TEMP}/pr.json")
+          PR_AUTHOR=$(jq -r '.user.login // empty' "${RUNNER_TEMP}/pr.json")
+          PR_URL=$(jq -r '.html_url // empty' "${RUNNER_TEMP}/pr.json")
+
+          stop_with_comment() {
+            local msg="$1"
+            gh pr comment "$PR_NUMBER" -R "$REPO" --body "$msg"
+            {
+              echo "proceed=false"
+              echo "pr_url=${PR_URL}"
+              echo "escalate_reason="
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+
+          if [[ "$PR_STATE" != "open" ]]; then
+            stop_with_comment "Skipping \`@feenky fix-ci\`: PR #${PR_NUMBER} is not open (state: \`${PR_STATE}\`)."
+          fi
+          if [[ "$HEAD_REPO" != "$REPO" ]]; then
+            stop_with_comment "Skipping \`@feenky fix-ci\`: refusing to push commits to external fork \`${HEAD_REPO}\`."
+          fi
+          if [[ "$PR_AUTHOR" == "dependabot[bot]" || "$HEAD_REF" == dependabot/* ]]; then
+            stop_with_comment "Skipping \`@feenky fix-ci\`: Dependabot PRs are managed by \`dependabot-agent.yml\`."
+          fi
+
+          gh api --paginate "repos/${REPO}/commits/${HEAD_SHA}/check-runs?per_page=100" \
+            --jq '.check_runs' | jq -s 'add // []' > "${RUNNER_TEMP}/check-runs.json"
+          gh api "repos/${REPO}/commits/${HEAD_SHA}/status" \
+            > "${RUNNER_TEMP}/status.json" 2>/dev/null || echo '{"statuses":[]}' > "${RUNNER_TEMP}/status.json"
+
+          EXCLUDE_ARGS=(
+            --exclude-name "ChatOps Agent"
+            --exclude-name "Feenky ChatOps"
+            --exclude-name "Builder Agent"
+            --exclude-name "Feenky Builder"
+          )
+          if [[ -n "$WORKFLOW_NAME" ]]; then
+            EXCLUDE_ARGS+=(--exclude-name "$WORKFLOW_NAME")
+          fi
+          if [[ -n "$INPUT_EXCLUDE_CHECK_NAMES" ]]; then
+            IFS=',' read -r -a EXTRA_EXCLUDES <<< "$INPUT_EXCLUDE_CHECK_NAMES"
+            for name in "${EXTRA_EXCLUDES[@]}"; do
+              trimmed="$(echo "$name" | xargs)"
+              [[ -n "$trimmed" ]] && EXCLUDE_ARGS+=(--exclude-name "$trimmed")
+            done
+          fi
+
+          python3 "$FEENKY_DIR/scripts/check_pr_checks.py" \
+            --check-runs-json "${RUNNER_TEMP}/check-runs.json" \
+            --status-json "${RUNNER_TEMP}/status.json" \
+            "${EXCLUDE_ARGS[@]}" \
+            --output-json "${RUNNER_TEMP}/checks-summary.json"
+          cat "${RUNNER_TEMP}/checks-summary.json"
+
+          AGG_STATE=$(jq -r '.state // "missing"' "${RUNNER_TEMP}/checks-summary.json")
+          FAILED_CHECKS=$(jq -r '(.failed_checks // []) | join(", ")' "${RUNNER_TEMP}/checks-summary.json")
+          if [[ "$AGG_STATE" != "failure" ]]; then
+            stop_with_comment "Nothing to fix on PR #${PR_NUMBER}: aggregate check state is \`${AGG_STATE}\`."
+          fi
+
+          gh api --paginate "repos/${REPO}/issues/${PR_NUMBER}/comments?per_page=100" \
+            --jq '.' | jq -s 'add // []' > "${RUNNER_TEMP}/issue-comments.json"
+          ATTEMPTS=$(python3 -c '
+          import json, sys
+          from pathlib import Path
+          sys.path.insert(0, sys.argv[1] + "/scripts")
+          import builder_agent
+          comments = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
+          print(builder_agent.count_followup_attempts(comments))
+          ' "$FEENKY_DIR" "${RUNNER_TEMP}/issue-comments.json")
+
+          if [[ "$ATTEMPTS" -ge "$MAX_FOLLOWUP_ATTEMPTS" ]]; then
+            if [[ "$DRY_RUN" == "true" ]]; then
+              stop_with_comment "[DRY RUN] \`@feenky fix-ci\` would escalate PR #${PR_NUMBER}: reached limit of ${ATTEMPTS}/${MAX_FOLLOWUP_ATTEMPTS} autonomous follow-up attempt(s)."
+            fi
+            DELIM="FIXCI_PRE_${RANDOM}_${RANDOM}_$$"
+            {
+              echo "proceed=false"
+              echo "pr_url=${PR_URL}"
+              echo "escalate_reason<<${DELIM}"
+              printf 'CI is still failing after %s autonomous follow-up attempt(s) (limit: %s). Failed checks: %s\n' "$ATTEMPTS" "$MAX_FOLLOWUP_ATTEMPTS" "$FAILED_CHECKS"
+              echo "$DELIM"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [[ "$DRY_RUN" == "true" ]]; then
+            stop_with_comment "[DRY RUN] \`@feenky fix-ci\` would attempt a bounded CI fix on PR #${PR_NUMBER} (\`${HEAD_REF}\`) for failed checks: ${FAILED_CHECKS}."
+          fi
+
+          DELIM="FIXCI_OK_${RANDOM}_${RANDOM}_$$"
+          {
+            echo "proceed=true"
+            echo "base_ref=${BASE_REF}"
+            echo "head_ref=${HEAD_REF}"
+            echo "head_sha=${HEAD_SHA}"
+            echo "pr_url=${PR_URL}"
+            echo "failed_checks<<${DELIM}"
+            printf '%s\n' "$FAILED_CHECKS"
+            echo "$DELIM"
+            echo "escalate_reason="
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Checkout PR branch
+        if: steps.preflight.outputs.proceed == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.preflight.outputs.head_sha }}
+          path: work
+          fetch-depth: 0
+          token: ${{ steps.app_token.outputs.token }}
+
+      - name: Collect failed CI logs and build fix-ci prompt
+        id: prepare
+        if: steps.preflight.outputs.proceed == 'true'
+        working-directory: work
+        env:
+          GH_TOKEN: ${{ steps.app_token.outputs.token }}
+          WORKFLOW_NAME: ${{ github.workflow }}
+          REPO: ${{ github.repository }}
+          BASE_REF: ${{ steps.preflight.outputs.base_ref }}
+          HEAD_REF: ${{ steps.preflight.outputs.head_ref }}
+          HEAD_SHA: ${{ steps.preflight.outputs.head_sha }}
+          FAILED_CHECKS: ${{ steps.preflight.outputs.failed_checks }}
+          EXTRA_ARGS: ${{ needs.parse.outputs.args }}
+          POLICY_FILE: ${{ inputs.policy_file }}
+        run: |
+          set -euo pipefail
+          git fetch origin "refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
+          git fetch origin "refs/heads/${HEAD_REF}:refs/remotes/origin/${HEAD_REF}"
+          BEFORE_SHA=$(git rev-parse HEAD)
+
+          git diff --stat "origin/${BASE_REF}...HEAD" > "${RUNNER_TEMP}/diff-stat.txt"
+          git diff "origin/${BASE_REF}...HEAD" > "${RUNNER_TEMP}/pr-diff.txt"
+
+          RUNS_JSON="${RUNNER_TEMP}/failed-runs.json"
+          gh api "repos/${REPO}/actions/runs?head_sha=${HEAD_SHA}&per_page=30" \
+            | jq --arg wf_name "$WORKFLOW_NAME" '
+              [.workflow_runs[]
+                | select(.name != "ChatOps Agent" and .name != "Feenky ChatOps" and .name != $wf_name and .status == "completed")
+              ]
+              | group_by(.name)
+              | map(sort_by(.created_at) | last)
+              | map(select(.conclusion == "failure" or .conclusion == "timed_out" or .conclusion == "action_required" or .conclusion == "startup_failure"))
+              | map({id, name, conclusion})
+            ' > "$RUNS_JSON" 2>/dev/null || echo '[]' > "$RUNS_JSON"
+
+          : > "${RUNNER_TEMP}/ci-failed-raw.log"
+          while IFS= read -r run_id; do
+            [[ -z "$run_id" ]] && continue
+            RUN_NAME=$(jq -r --argjson id "$run_id" '.[] | select(.id == $id) | .name' "$RUNS_JSON")
+            {
+              echo "=== Workflow: ${RUN_NAME} (run ${run_id}) ==="
+              gh api "repos/${REPO}/actions/runs/${run_id}/jobs" \
+                --jq '[.jobs[] | select(.conclusion != "success" and .conclusion != "skipped" and .conclusion != "neutral") | "\(.name) (\(.conclusion))"] | join(", ")' 2>/dev/null || true
+              gh run view "$run_id" --log-failed 2>/dev/null || echo "(no failed logs available)"
+              echo ""
+            } >> "${RUNNER_TEMP}/ci-failed-raw.log"
+          done < <(jq -r '.[].id' "$RUNS_JSON")
+
+          if [[ -s "${RUNNER_TEMP}/ci-failed-raw.log" ]]; then
+            tail -c 25000 "${RUNNER_TEMP}/ci-failed-raw.log" > "${RUNNER_TEMP}/ci-failed.log"
+          else
+            echo "(no failed GitHub Actions logs available)" > "${RUNNER_TEMP}/ci-failed.log"
+          fi
+
+          POLICY_ARGS=()
+          if [[ -n "$POLICY_FILE" ]]; then
+            POLICY_ARGS+=(--policy-file "$POLICY_FILE")
+          fi
+
+          python3 "$FEENKY_DIR/scripts/builder_agent.py" build-followup-prompt \
+            --repo "$REPO" \
+            --repo-root "$PWD" \
+            --pr-json "${RUNNER_TEMP}/pr.json" \
+            --kind "fix-ci" \
+            --diff-stat-file "${RUNNER_TEMP}/diff-stat.txt" \
+            --diff-file "${RUNNER_TEMP}/pr-diff.txt" \
+            --failed-checks "$FAILED_CHECKS" \
+            --ci-log-file "${RUNNER_TEMP}/ci-failed.log" \
+            --extra-instructions "$EXTRA_ARGS" \
+            "${POLICY_ARGS[@]}" \
+            --output-file "${RUNNER_TEMP}/fix-ci-prompt.txt"
+
+          echo "before_sha=${BEFORE_SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up repo runtimes via mise (best-effort)
+        if: steps.preflight.outputs.proceed == 'true'
+        continue-on-error: true
+        uses: jdx/mise-action@a5ec3d509d64a7ab52a24d42140b1d69468bb72d # v5.7.1
+        env:
+          MISE_RUBY_COMPILE: "false"
+        with:
+          working_directory: work
+
+      - name: Run agy fix-ci
+        id: agy_fix
+        if: steps.preflight.outputs.proceed == 'true'
+        continue-on-error: true
+        uses: mhoofman/feenky/actions/run-agy@v1
+        with:
+          prompt-file: ${{ runner.temp }}/fix-ci-prompt.txt
+          model: ${{ inputs.gemini_model || vars.GEMINI_MODEL || 'gemini-4-hydrogen' }}
+          fallback-models: gemini-4-hydrogen,gemini-3.8-flash
+          effort: ${{ inputs.gemini_effort || 'high' }}
+          timeout: ${{ inputs.timeout || '15m' }}
+          allow-edits: "true"
+          working-directory: work
+          gemini-api-key: ${{ secrets.GEMINI_API_KEY }}
+          output-file: ${{ runner.temp }}/agy-fix-ci.json
+
+      - name: Validate with control-plane gate, commit, and push fix
+        id: apply
+        if: steps.preflight.outputs.proceed == 'true'
+        working-directory: work
+        env:
+          GH_TOKEN: ${{ steps.app_token.outputs.token }}
+          BOT_NAME: ${{ steps.app_identity.outputs.bot_login }}
+          BOT_EMAIL: ${{ steps.app_identity.outputs.bot_email }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ needs.parse.outputs.issue_number }}
+          HEAD_REF: ${{ steps.preflight.outputs.head_ref }}
+          BEFORE_SHA: ${{ steps.prepare.outputs.before_sha }}
+          AGY_STATUS: ${{ steps.agy_fix.outputs.status }}
+          AGY_MODEL: ${{ steps.agy_fix.outputs.model-used }}
+          AGY_ERROR: ${{ steps.agy_fix.outputs.error }}
+        run: |
+          set -euo pipefail
+
+          cleanup_and_escalate() {
+            local reason="$1"
+            local delim="FIXCI_ESC_${RANDOM}_${RANDOM}_$$"
+            git reset --hard "$BEFORE_SHA" >/dev/null 2>&1 || true
+            git clean -fd >/dev/null 2>&1 || true
+            {
+              echo "applied=false"
+              echo "escalate_reason<<${delim}"
+              printf '%s\n' "$reason"
+              echo "$delim"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+
+          if [[ -d .gemini ]] && ! git ls-files --error-unmatch .gemini >/dev/null 2>&1; then
+            rm -rf .gemini
+          fi
+
+          AGY_SUMMARY=""
+          if [[ -s "${RUNNER_TEMP}/agy-fix-ci.json" ]]; then
+            AGY_SUMMARY=$(jq -r '.response // empty' "${RUNNER_TEMP}/agy-fix-ci.json" 2>/dev/null | head -c 1500 || true)
+          fi
+
+          if [[ "$AGY_STATUS" != "SUCCESS" ]]; then
+            cleanup_and_escalate "Autonomous CI fix failed (agy error: ${AGY_ERROR:-unknown})."
+          fi
+
+          {
+            git diff --name-only "$BEFORE_SHA"
+            git diff --name-only
+            git diff --cached --name-only
+            git ls-files --others --exclude-standard
+          } | sed '/^$/d' | sort -u > "${RUNNER_TEMP}/changed-files.txt"
+
+          if [[ ! -s "${RUNNER_TEMP}/changed-files.txt" ]]; then
+            cleanup_and_escalate "Autonomous CI fix made no changes.${AGY_SUMMARY:+ Agent notes: ${AGY_SUMMARY}}"
+          fi
+
+          python3 "$FEENKY_DIR/scripts/control_plane_gate.py" \
+            --changed-files-file "${RUNNER_TEMP}/changed-files.txt" \
+            --output-json "${RUNNER_TEMP}/cp-gate.json"
+          cat "${RUNNER_TEMP}/cp-gate.json"
+
+          GATE_PASSED=$(jq -r '.passed' "${RUNNER_TEMP}/cp-gate.json")
+          if [[ "$GATE_PASSED" != "true" ]]; then
+            GATE_REASONS=$(jq -r '.reasons | join("; ")' "${RUNNER_TEMP}/cp-gate.json")
+            cleanup_and_escalate "CI fix changes rejected by control-plane gate: ${GATE_REASONS}"
+          fi
+
+          git reset --soft "$BEFORE_SHA"
+          git config user.name "$BOT_NAME"
+          git config user.email "$BOT_EMAIL"
+          git add -A
+          git commit -m "fix: resolve CI failure on PR #${PR_NUMBER}"
+          NEW_SHA=$(git rev-parse HEAD)
+          git push origin "HEAD:refs/heads/${HEAD_REF}"
+
+          gh pr edit "$PR_NUMBER" -R "$REPO" --remove-label "feenky:ready" 2>/dev/null || true
+
+          CHANGED_LIST=$(sed 's/^/- `/' "${RUNNER_TEMP}/changed-files.txt" | sed 's/$/`/')
+          SUMMARY_BLOCK=""
+          if [[ -n "$AGY_SUMMARY" ]]; then
+            SUMMARY_BLOCK=$'\n\nAgent summary:\n'"${AGY_SUMMARY}"
+          fi
+          gh pr comment "$PR_NUMBER" -R "$REPO" \
+            --body "$(cat <<EOF
+          <!-- feenky:fix-ci-attempt sha=${NEW_SHA} -->
+          Pushed autonomous CI fix commit \`${NEW_SHA:0:7}\` (model: \`${AGY_MODEL}\`) to re-trigger CI.
+
+          Modified files:
+          ${CHANGED_LIST}${SUMMARY_BLOCK}
+          EOF
+          )"
+
+          {
+            echo "applied=true"
+            echo "escalate_reason="
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Escalate PR and send optional SNS notification
+        if: steps.preflight.outputs.escalate_reason != '' || steps.apply.outputs.escalate_reason != ''
+        env:
+          GH_TOKEN: ${{ steps.app_token.outputs.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ needs.parse.outputs.issue_number }}
+          PR_URL: ${{ steps.preflight.outputs.pr_url }}
+          REASON_PRE: ${{ steps.preflight.outputs.escalate_reason }}
+          REASON_APPLY: ${{ steps.apply.outputs.escalate_reason }}
+          SNS_TOPIC_ARN: ${{ needs.parse.outputs.sns_topic_arn }}
+          AWS_CREDS_OUTCOME: ${{ steps.aws_creds.outcome }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          REASON="${REASON_PRE:-$REASON_APPLY}"
+          gh label create "needs-human" -R "$REPO" --color "fbca04" --description "Escalated for human judgment or intervention" --force >/dev/null 2>&1 || true
+          gh pr edit "$PR_NUMBER" -R "$REPO" --add-label "needs-human"
+          gh pr comment "$PR_NUMBER" -R "$REPO" --body "$(cat <<EOF
+          ### Escalated for human review (\`needs-human\`)
+
+          - **Command:** \`@feenky fix-ci\`
+          - **Workflow run:** ${RUN_URL}
+
+          **Reason:**
+          ${REASON}
+          EOF
+          )"
+
+          if [[ -n "$SNS_TOPIC_ARN" && "$AWS_CREDS_OUTCOME" == "success" ]]; then
+            SUBJECT="[${REPO}] Action needed (needs-human): PR #${PR_NUMBER}"
+            aws sns publish \
+              --topic-arn "$SNS_TOPIC_ARN" \
+              --subject "${SUBJECT:0:99}" \
+              --message "$(printf '%s @feenky fix-ci escalated PR #%s (needs-human)\n\nPR: %s\nRun: %s\n\nReason:\n%s' "$REPO" "$PR_NUMBER" "$PR_URL" "$RUN_URL" "$REASON")" \
+              || echo "::warning::Failed to publish SNS escalation notification"
+          fi

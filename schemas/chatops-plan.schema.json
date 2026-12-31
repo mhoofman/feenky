@@ -1,0 +1,42 @@
+{
+  "type": "object",
+  "properties": {
+    "summary": { "type": "string" },
+    "steps": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "affected_files": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "verification": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "risks": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "open_questions": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "control_plane_warning": { "type": "boolean" },
+    "estimated_effort": {
+      "type": "string",
+      "enum": ["small", "medium", "large"]
+    }
+  },
+  "required": [
+    "summary",
+    "steps",
+    "affected_files",
+    "verification",
+    "risks",
+    "open_questions",
+    "control_plane_warning",
+    "estimated_effort"
+  ],
+  "additionalProperties": false
+}

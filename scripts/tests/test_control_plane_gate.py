@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import io
+import json
 import sys
+import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 
 SCRIPTS_DIR = str(Path(__file__).resolve().parent.parent)
@@ -133,6 +137,73 @@ class TestControlPlaneGate(unittest.TestCase):
         self.assertIs(gate.normalize_path, cpg.normalize_path)
         self.assertIs(gate.is_traversal_path, cpg.is_traversal_path)
         self.assertIs(gate.is_control_plane_path, cpg.is_control_plane_path)
+
+    def test_evaluate_clean_empty_and_violations(self) -> None:
+        ok = cpg.evaluate(["src/app.py", "./src/util.py", "src/app.py"])
+        self.assertTrue(ok["passed"])
+        self.assertEqual(ok["checked_files"], ["src/app.py", "src/util.py"])
+        self.assertEqual(ok["violations"], [])
+        self.assertEqual(ok["reasons"], [])
+
+        empty_fail = cpg.evaluate([])
+        self.assertFalse(empty_fail["passed"])
+        self.assertIn("No changed files detected", empty_fail["reasons"])
+
+        empty_ok = cpg.evaluate([], allow_empty=True)
+        self.assertTrue(empty_ok["passed"])
+
+        bad = cpg.evaluate(
+            [
+                "src/app.py",
+                ".github/workflows/ci.yml",
+                "docs/AGENTS.md",
+                "../escape.txt",
+            ]
+        )
+        self.assertFalse(bad["passed"])
+        self.assertEqual(
+            bad["violations"],
+            [".github/workflows/ci.yml", "docs/AGENTS.md", "../escape.txt"],
+        )
+        self.assertTrue(any("control-plane" in r for r in bad["reasons"]))
+        self.assertTrue(any("traversal" in r for r in bad["reasons"]))
+
+    def test_cli_and_github_output(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            files_list = tmp / "changed.txt"
+            out_json = tmp / "out.json"
+            gh_out = tmp / "gh_out.txt"
+            files_list.write_text("src/main.py\n.github/CODEOWNERS\n", encoding="utf-8")
+
+            rc = cpg.main(
+                [
+                    "--changed-files-file",
+                    str(files_list),
+                    "--file",
+                    "AGENTS.md",
+                    "--output-json",
+                    str(out_json),
+                    "--github-output",
+                    str(gh_out),
+                ]
+            )
+            self.assertEqual(rc, 0)
+
+            payload = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertFalse(payload["passed"])
+            self.assertEqual(payload["violations"], [".github/CODEOWNERS", "AGENTS.md"])
+
+            outputs = gh_out.read_text(encoding="utf-8")
+            self.assertIn("passed=false\n", outputs)
+            self.assertIn("violation_count=2\n", outputs)
+            self.assertIn("Protected control-plane path modified: .github/CODEOWNERS", outputs)
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc2 = cpg.main(["--file", "README.md"])
+            self.assertEqual(rc2, 0)
+            self.assertTrue(json.loads(buf.getvalue())["passed"])
 
 
 if __name__ == "__main__":

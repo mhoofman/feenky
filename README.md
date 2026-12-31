@@ -30,6 +30,11 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the full charter, hat model, autonomy
 - Configure repository variables (optional defaults; can also be passed as `with:` inputs):
   - `APP_CLIENT_ID` — GitHub App client ID (required if not passed via `with.app_client_id`).
   - `AGENT_DRY_RUN` — `"true"` (default) or `"false"`.
+  - `BUILDER_DRY_RUN` — `"true"` (default) or `"false"` for the Builder hat.
+  - `BUILDER_MAX_OPEN_PRS` — `"1"` (default) WIP cap for open non-Dependabot Feenky PRs.
+  - `BUILDER_MAX_FOLLOWUP_ATTEMPTS` — `"2"` (default) bounded retry cap for Builder/ChatOps follow-ups.
+  - `CHATOPS_DRY_RUN` — optional override for `@feenky` ChatOps (falls back to `BUILDER_DRY_RUN`, then `"true"`).
+  - `FEENKY_ALLOWED_ACTORS` — optional comma-separated GitHub logins authorized to trigger/approve Builder and `@feenky` ChatOps runs (defaults to repository owner).
   - `AUTO_MERGE_SEMVER` — `"patch"`, `"minor"` (default), or `"llm"`.
   - `MAX_REMEDIATION_ATTEMPTS` — `"1"` (default).
   - `RELEASE_LABEL` — `"auto-release:patch"` (default; set `"none"` to disable). Applied only when `agy` returns `release_impact: "patch"`.
@@ -121,7 +126,93 @@ jobs:
       APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
 ```
 
-### 4. Standalone `run-agy` Action
+### 4. Builder Hat (Approved Issues → PRs)
+
+Create `.github/workflows/implement.yml` in a target repository to run the Tier 1 Builder priority loop (PR review feedback / red CI → `feenky:ready` → WIP-capped `feenky:approved` issues, protected by `control_plane_gate.py` and `actor_gate.py`):
+
+```yaml
+name: Feenky Builder
+
+on:
+  schedule:
+    - cron: "0 14 * * 1"
+  issues:
+    types: [labeled]
+  pull_request_review:
+    types: [submitted]
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches:
+      - "feenky/**"
+  workflow_dispatch:
+    inputs:
+      issue_number:
+        type: string
+        required: false
+        default: ""
+      pr_number:
+        type: string
+        required: false
+        default: ""
+      dry_run:
+        description: "Override BUILDER_DRY_RUN repo variable ('true' or 'false'; blank uses repo var or 'true')"
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  builder:
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+      issues: read
+      pull-requests: read
+      id-token: write
+    uses: mhoofman/feenky/.github/workflows/implement-agent.yml@v1
+    with:
+      issue_number: ${{ inputs.issue_number || '' }}
+      pr_number: ${{ inputs.pr_number || '' }}
+      dry_run: ${{ inputs.dry_run || '' }}
+    secrets:
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+```
+
+### 5. `@feenky` ChatOps Dispatcher
+
+Create `.github/workflows/chatops.yml` in a target repository to handle authorized `@feenky plan` (Tier 0 read-only), `@feenky implement` (Tier 1 issue → PR), and `@feenky fix-ci` (Tier 1 bounded PR CI fix) comments:
+
+```yaml
+name: Feenky ChatOps
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+
+jobs:
+  chatops:
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+      issues: write
+      pull-requests: write
+      id-token: write
+    uses: mhoofman/feenky/.github/workflows/chatops-agent.yml@v1
+    secrets:
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+```
+
+### 6. Standalone `run-agy` Action
 
 You can also invoke the headless Antigravity CLI composite action directly:
 
