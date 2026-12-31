@@ -285,6 +285,7 @@ class TestBuilderAgent(unittest.TestCase):
                 file_tree="scripts/a.py\n",
             )
             self.assertIn("NEVER modify protected control-plane files", impl_prompt)
+            self.assertIn("Tool budget & batching:", impl_prompt)
             self.assertIn("Issue #42: Add helper", impl_prompt)
 
             followup_prompt = builder_agent.build_followup_prompt(
@@ -299,6 +300,7 @@ class TestBuilderAgent(unittest.TestCase):
                 ci_log="AssertionError",
             )
             self.assertIn("@feenky fix-ci", followup_prompt)
+            self.assertIn("Tool budget & batching:", followup_prompt)
             self.assertIn("AssertionError", followup_prompt)
             self.assertIn("a.py:3", followup_prompt)
 

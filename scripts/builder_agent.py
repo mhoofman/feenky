@@ -630,9 +630,10 @@ def _control_plane_rules() -> list[str]:
         "STRICT RULES (enforced deterministically after you finish):",
         "1. NEVER modify protected control-plane files (`.github/**`, `.gemini/**`, `.claude/**`, `.cursor/**`, `.codex/**`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `COPILOT.md`).",
         "2. Keep changes strictly minimal and scoped to the task; do not refactor unrelated code.",
-        "3. Run the relevant local verification checks documented in `AGENTS.md` (e.g. unit tests, validation, linters) if available in the environment.",
-        "4. Do NOT commit or push; the workflow validates your diff and commits it with the bot identity.",
-        "5. If the task is ambiguous, blocked, or requires editing protected control-plane files, leave the working tree completely clean (no edits) and clearly explain why in your final response.",
+        "3. Tool budget & batching: start from the injected docs and repository file list, read only the 2-6 directly relevant files via `read_file` (avoid exploratory `run_command` loops like `find`/`ls`/`grep`), apply edits directly, and run a single batched verification command (e.g., `make ci`) at the end so runs stay fast and within API request budgets.",
+        "4. Run the relevant local verification checks documented in `AGENTS.md` (e.g. unit tests, validation, linters) if available in the environment.",
+        "5. Do NOT commit or push; the workflow validates your diff and commits it with the bot identity.",
+        "6. If the task is ambiguous, blocked, or requires editing protected control-plane files, leave the working tree completely clean (no edits) and clearly explain why in your final response.",
     ]
 
 
