@@ -1,4 +1,5 @@
 import importlib.util
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -123,6 +124,56 @@ class TestValidateRepoPinning(unittest.TestCase):
             with self.assertRaises(SystemExit) as ctx:
                 validate_repo.validate_action_pinning(root)
             self.assertIn(".github/workflows/bad.yml / test", str(ctx.exception))
+
+
+class TestValidateRepoScriptModes(unittest.TestCase):
+    def test_find_non_executable_shebang_scripts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            scripts_dir = root / "scripts"
+            scripts_dir.mkdir()
+            (scripts_dir / "exec_ok.py").write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+            (scripts_dir / "exec_bad.py").write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+            (scripts_dir / "lib.py").write_text("print('no shebang')\n", encoding="utf-8")
+
+            entries = [
+                ("100755", "scripts/exec_ok.py"),
+                ("100644", "scripts/exec_bad.py"),
+                ("100644", "scripts/lib.py"),
+                ("100644", "scripts/missing.py"),
+            ]
+            violations = validate_repo.find_non_executable_shebang_scripts(entries, root)
+            self.assertEqual(
+                violations,
+                ["scripts/exec_bad.py (git index mode 100644, expected 100755)"],
+            )
+
+    def test_validate_script_executables_detects_non_exec_with_filemode_false(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            scripts_dir = root / "scripts"
+            scripts_dir.mkdir()
+            script = scripts_dir / "tool.py"
+            script.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            subprocess.run(
+                ["git", "-C", str(root), "config", "core.filemode", "false"],
+                check=True,
+            )
+            subprocess.run(["git", "-C", str(root), "add", "scripts/tool.py"], check=True)
+
+            with self.assertRaises(SystemExit) as ctx:
+                validate_repo.validate_script_executables(root)
+            msg = str(ctx.exception)
+            self.assertIn("scripts/tool.py", msg)
+            self.assertIn("git update-index --chmod=+x scripts/tool.py", msg)
+
+            subprocess.run(
+                ["git", "-C", str(root), "update-index", "--chmod=+x", "scripts/tool.py"],
+                check=True,
+            )
+            validate_repo.validate_script_executables(root)
 
 
 if __name__ == "__main__":

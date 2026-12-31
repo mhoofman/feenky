@@ -150,6 +150,54 @@ def validate_action_pinning(repo_root: Path = REPO_ROOT) -> None:
         sys.exit("Action pinning check failed:\n" + "\n".join(f"- {v}" for v in violations))
 
 
+def find_non_executable_shebang_scripts(
+    staged_entries: list[tuple[str, str]],
+    repo_root: Path = REPO_ROOT,
+) -> list[str]:
+    """Return violations for `.py` files with a shebang that are not mode `100755` in git."""
+    violations: list[str] = []
+    for mode, rel_path in staged_entries:
+        if not rel_path.endswith(".py"):
+            continue
+        file_path = repo_root / rel_path
+        if not file_path.is_file():
+            continue
+        with file_path.open("rb") as fh:
+            prefix = fh.read(2)
+        if prefix == b"#!" and mode != "100755":
+            violations.append(f"{rel_path} (git index mode {mode}, expected 100755)")
+    return violations
+
+
+def validate_script_executables(repo_root: Path = REPO_ROOT) -> None:
+    res = subprocess.run(
+        ["git", "-C", str(repo_root), "ls-files", "--stage", "scripts/"],
+        text=True,
+        capture_output=True,
+    )
+    if res.returncode != 0:
+        return
+
+    staged_entries: list[tuple[str, str]] = []
+    for line in res.stdout.splitlines():
+        if "\t" not in line:
+            continue
+        meta, rel_path = line.split("\t", 1)
+        parts = meta.split()
+        if parts:
+            staged_entries.append((parts[0], rel_path))
+
+    violations = find_non_executable_shebang_scripts(staged_entries, repo_root)
+    if violations:
+        bad_paths = " ".join(v.split(" ", 1)[0] for v in violations)
+        sys.exit(
+            "Script executable mode check failed (ruff EXE001 guard):\n"
+            + "\n".join(f"- {v}" for v in violations)
+            + f"\nFix with: git update-index --chmod=+x {bad_paths}"
+        )
+    print("OK script modes: scripts/")
+
+
 def validate_json_schemas() -> None:
     schema_files = [
         str(Path(p).relative_to(REPO_ROOT))
@@ -315,6 +363,7 @@ def smoke_test_run_agy_stream_parser() -> None:
 def main() -> int:
     validate_yaml_and_bash()
     validate_action_pinning()
+    validate_script_executables()
     validate_json_schemas()
     smoke_test_run_agy_extractor()
     smoke_test_run_agy_stream_parser()
