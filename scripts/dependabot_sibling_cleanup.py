@@ -20,7 +20,7 @@ import dependabot_metadata  # noqa: E402
 
 NEEDS_HUMAN_LABELS = {"dependabot:needs-human", "security:needs-human"}
 CONFLICT_ERROR_REGEX = re.compile(
-    r"422|conflict|cannot be rebased|could not be rebased|not mergeable|dirty",
+    r"422|conflict|cannot be rebased|could not be rebased|not mergeable|dirty|could not apply|patch failed|failed to merge",
     re.IGNORECASE,
 )
 DEPENDABOT_LOGIN = "dependabot[bot]"
@@ -169,22 +169,25 @@ def plan(
             continue
 
         mergeable_state = str(pr.get("mergeable_state") or "")
+        rebase_reason = ""
         if merged_eco and sibling_eco == merged_eco:
-            actions.append(
-                {
-                    "action": "rebase",
-                    "pr_number": number,
-                    "reason": f"Same ecosystem ({merged_eco}) updated by #{merged_number}",
-                }
+            rebase_reason = (
+                f"Same ecosystem ({merged_eco}) updated by #{merged_number}"
             )
         elif mergeable_state in ("dirty", "behind"):
-            actions.append(
-                {
-                    "action": "rebase",
-                    "pr_number": number,
-                    "reason": f"Branch is {mergeable_state} after #{merged_number}",
-                }
-            )
+            rebase_reason = f"Branch is {mergeable_state} after #{merged_number}"
+
+        if rebase_reason:
+            action_item: dict[str, Any] = {
+                "action": "rebase",
+                "pr_number": number,
+                "reason": rebase_reason,
+            }
+            for field in ("base_ref", "head_ref", "head_sha"):
+                val = pr.get(field)
+                if val:
+                    action_item[field] = str(val)
+            actions.append(action_item)
 
     return actions
 
@@ -224,6 +227,117 @@ def gh_exec(*args: str) -> bool:
     return True
 
 
+def git_capture(git_dir: str, *args: str) -> tuple[str, str, int]:
+    proc = subprocess.run(
+        ["git", "-C", git_dir, *args],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return (proc.stdout, proc.stderr, proc.returncode)
+
+
+def _rebase_pr_via_git(
+    pr_number: int,
+    base_ref: str,
+    head_ref: str,
+    head_sha: str,
+    git_dir: str,
+    bot_name: str,
+    bot_email: str,
+) -> None:
+    stdout, stderr, rc = git_capture(
+        git_dir,
+        "fetch",
+        "origin",
+        f"refs/heads/{base_ref}:refs/remotes/origin/{base_ref}",
+        f"refs/heads/{head_ref}:refs/remotes/origin/{head_ref}",
+    )
+    if rc != 0:
+        combined = f"{stderr} {stdout}".strip()
+        print(
+            f"git fetch for PR #{pr_number} failed (exit {rc}): {combined}",
+            file=sys.stderr,
+        )
+        return
+
+    stdout, stderr, rc = git_capture(
+        git_dir,
+        "checkout",
+        "--detach",
+        f"refs/remotes/origin/{head_ref}",
+    )
+    if rc != 0:
+        combined = f"{stderr} {stdout}".strip()
+        print(
+            f"git checkout for PR #{pr_number} failed (exit {rc}): {combined}",
+            file=sys.stderr,
+        )
+        return
+
+    orig_out, orig_err, orig_rc = git_capture(git_dir, "rev-parse", "HEAD")
+    if orig_rc != 0:
+        combined = f"{orig_err} {orig_out}".strip()
+        print(
+            f"git rev-parse HEAD for PR #{pr_number} failed (exit {orig_rc}): {combined}",
+            file=sys.stderr,
+        )
+        return
+    orig_sha = orig_out.strip()
+    lease_sha = head_sha or orig_sha
+
+    rebase_args: list[str] = []
+    if bot_name:
+        rebase_args.extend(["-c", f"user.name={bot_name}"])
+    if bot_email:
+        rebase_args.extend(["-c", f"user.email={bot_email}"])
+    rebase_args.extend(["rebase", f"refs/remotes/origin/{base_ref}"])
+
+    stdout, stderr, rc = git_capture(git_dir, *rebase_args)
+    if rc != 0:
+        git_capture(git_dir, "rebase", "--abort")
+        combined = f"{stderr} {stdout}".strip()
+        if CONFLICT_ERROR_REGEX.search(combined):
+            print(
+                f"Skipping rebase for PR #{pr_number} "
+                f"(merge conflict; yielding to Dependabot auto-rebase): {combined}"
+            )
+        else:
+            print(
+                f"git rebase for PR #{pr_number} failed (exit {rc}): {combined}",
+                file=sys.stderr,
+            )
+        return
+
+    new_out, new_err, new_rc = git_capture(git_dir, "rev-parse", "HEAD")
+    if new_rc != 0:
+        combined = f"{new_err} {new_out}".strip()
+        print(
+            f"git rev-parse HEAD after rebase for PR #{pr_number} failed "
+            f"(exit {new_rc}): {combined}",
+            file=sys.stderr,
+        )
+        return
+    new_sha = new_out.strip()
+    if new_sha == orig_sha:
+        print(f"PR #{pr_number} is already up to date with {base_ref}; skipping push.")
+        return
+
+    stdout, stderr, rc = git_capture(
+        git_dir,
+        "push",
+        f"--force-with-lease=refs/heads/{head_ref}:{lease_sha}",
+        "origin",
+        f"HEAD:refs/heads/{head_ref}",
+    )
+    if rc != 0:
+        combined = f"{stderr} {stdout}".strip()
+        print(
+            f"git push for PR #{pr_number} failed (exit {rc}): {combined}",
+            file=sys.stderr,
+        )
+
+
 def fetch_open_dependabot_prs(repo: str) -> list[dict[str, Any]]:
     raw_prs = gh_json("api", f"repos/{repo}/pulls?state=open&per_page=100") or []
     result: list[dict[str, Any]] = []
@@ -252,7 +366,9 @@ def fetch_open_dependabot_prs(repo: str) -> list[dict[str, Any]]:
             {
                 "number": number,
                 "user_login": str((pr.get("user") or {}).get("login") or ""),
+                "base_ref": str((pr.get("base") or {}).get("ref") or ""),
                 "head_ref": str((pr.get("head") or {}).get("ref") or ""),
+                "head_sha": str((pr.get("head") or {}).get("sha") or ""),
                 "labels": [
                     str(label.get("name") or "") for label in (pr.get("labels") or [])
                 ],
@@ -267,6 +383,9 @@ def execute(
     actions: list[dict[str, Any]],
     repo: str | None = None,
     dry_run: bool = False,
+    git_dir: str = "",
+    bot_name: str = "",
+    bot_email: str = "",
 ) -> None:
     repo_val = repo if repo is not None else os.environ.get("GITHUB_REPOSITORY", "")
     repo_args = ["-R", repo_val] if repo_val else []
@@ -294,32 +413,29 @@ def execute(
         elif action == "rebase":
             if dry_run:
                 print(
-                    f"[DRY RUN] Would rebase PR #{pr_number} via gh pr update-branch --rebase: {reason}"
+                    f"[DRY RUN] Would rebase PR #{pr_number} via git rebase: {reason}"
                 )
             else:
-                print(
-                    f"Rebasing PR #{pr_number} via gh pr update-branch --rebase: {reason}"
-                )
-                stdout, stderr, rc = gh_capture(
-                    "pr",
-                    "update-branch",
-                    str(pr_number),
-                    *repo_args,
-                    "--rebase",
-                )
-                if rc != 0:
-                    combined = f"{stderr} {stdout}".strip()
-                    if CONFLICT_ERROR_REGEX.search(combined):
-                        print(
-                            f"Skipping rebase for PR #{pr_number} "
-                            f"(merge conflict; yielding to Dependabot auto-rebase): {combined}"
-                        )
-                    else:
-                        print(
-                            f"gh pr update-branch {pr_number} {' '.join(repo_args)} "
-                            f"--rebase failed (exit {rc}): {combined}",
-                            file=sys.stderr,
-                        )
+                base_ref = str(item.get("base_ref") or "")
+                head_ref = str(item.get("head_ref") or "")
+                head_sha = str(item.get("head_sha") or "")
+                if git_dir and base_ref and head_ref:
+                    print(f"Rebasing PR #{pr_number} via git rebase: {reason}")
+                    _rebase_pr_via_git(
+                        pr_number=pr_number,
+                        base_ref=base_ref,
+                        head_ref=head_ref,
+                        head_sha=head_sha,
+                        git_dir=git_dir,
+                        bot_name=bot_name,
+                        bot_email=bot_email,
+                    )
+                else:
+                    print(
+                        f"Skipping rebase for PR #{pr_number} "
+                        f"(local git context unavailable; "
+                        f"yielding to Dependabot auto-rebase): {reason}"
+                    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -340,6 +456,21 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Print planned actions without modifying PRs",
     )
+    parser.add_argument(
+        "--git-dir",
+        default="",
+        help="Local git checkout directory used for rebasing stale sibling PRs",
+    )
+    parser.add_argument(
+        "--bot-name",
+        default="",
+        help="Git user.name used for local git rebases",
+    )
+    parser.add_argument(
+        "--bot-email",
+        default="",
+        help="Git user.email used for local git rebases",
+    )
     args = parser.parse_args(argv)
 
     if not args.repo:
@@ -359,7 +490,14 @@ def main(argv: list[str] | None = None) -> int:
     open_prs = fetch_open_dependabot_prs(args.repo)
     actions = plan(merged_pr=merged_pr, open_prs=open_prs)
     print(json.dumps(actions, indent=2))
-    execute(actions=actions, repo=args.repo, dry_run=args.dry_run)
+    execute(
+        actions=actions,
+        repo=args.repo,
+        dry_run=args.dry_run,
+        git_dir=args.git_dir,
+        bot_name=args.bot_name,
+        bot_email=args.bot_email,
+    )
     return 0
 
 

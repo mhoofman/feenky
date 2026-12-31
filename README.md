@@ -23,6 +23,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the full charter, hat model, autonomy
 ### 1. Prerequisites
 
 - Install the **Feenky** GitHub App on the target repository (needs `Contents`, `Pull requests`, `Issues`, and `Workflows` write, plus `Vulnerability alerts` read).
+- Enable **Allow squash merging** (`allow_squash_merge: true`) in the target repository settings (required by `dependabot-agent.yml` and recommended for `release-please`).
 - Configure repository secrets:
   - `GEMINI_API_KEY` — Google AI Studio API key for headless `agy`.
   - `APP_PRIVATE_KEY` — GitHub App private key.

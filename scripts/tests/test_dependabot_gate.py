@@ -290,6 +290,141 @@ class TestDependabotGate(unittest.TestCase):
             self.assertFalse(result["passed"])
             self.assertIn("passed=false\n", out_gh.read_text(encoding="utf-8"))
 
+    def test_squash_merge_gate_and_repo_json_extraction(self) -> None:
+        self.assertIs(gate.extract_allow_squash_merge({"allow_squash_merge": True}), True)
+        self.assertIs(gate.extract_allow_squash_merge({"allow_squash_merge": False}), False)
+        self.assertIsNone(gate.extract_allow_squash_merge({"allow_squash_merge": None}))
+        self.assertIs(
+            gate.extract_allow_squash_merge(
+                {"data": {"repository": {"squashMergeAllowed": True}}}
+            ),
+            True,
+        )
+        self.assertIs(
+            gate.extract_allow_squash_merge(
+                {"data": {"repository": {"squashMergeAllowed": False}}}
+            ),
+            False,
+        )
+        self.assertIs(gate.extract_allow_squash_merge({"squashMergeAllowed": True}), True)
+        self.assertIsNone(gate.extract_allow_squash_merge({}))
+        self.assertIsNone(gate.extract_allow_squash_merge(None))
+
+        ok = gate.evaluate(
+            mode="merge",
+            metadata=self.base_meta,
+            changed_files=["Gemfile.lock"],
+            allow_squash_merge=True,
+            require_squash_merge=True,
+        )
+        self.assertTrue(ok["passed"], ok["reasons"])
+
+        disabled = gate.evaluate(
+            mode="merge",
+            metadata=self.base_meta,
+            changed_files=["Gemfile.lock"],
+            allow_squash_merge=False,
+            require_squash_merge=True,
+        )
+        self.assertFalse(disabled["passed"])
+        self.assertTrue(any("allow_squash_merge=false" in r for r in disabled["reasons"]))
+
+        unavailable = gate.evaluate(
+            mode="merge",
+            metadata=self.base_meta,
+            changed_files=["Gemfile.lock"],
+            allow_squash_merge=None,
+            require_squash_merge=True,
+        )
+        self.assertFalse(unavailable["passed"])
+        self.assertTrue(
+            any("allow_squash_merge unavailable" in r for r in unavailable["reasons"])
+        )
+
+        # Remediation mode ignores require_squash_merge.
+        remediation = gate.evaluate(
+            mode="remediation",
+            metadata=self.base_meta,
+            changed_files=["Gemfile.lock"],
+            original_files=["Gemfile.lock"],
+            allow_squash_merge=False,
+            require_squash_merge=True,
+        )
+        self.assertTrue(remediation["passed"], remediation["reasons"])
+
+    def test_cli_repo_json_squash_merge_check(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            meta_path = tmp_dir / "meta.json"
+            files_path = tmp_dir / "files.txt"
+            meta_path.write_text(json.dumps(self.base_meta), encoding="utf-8")
+            files_path.write_text("Gemfile.lock\n", encoding="utf-8")
+
+            cases = [
+                ("rest_enabled", {"allow_squash_merge": True}, True),
+                ("rest_disabled", {"allow_squash_merge": False}, False),
+                (
+                    "graphql_enabled",
+                    {"data": {"repository": {"squashMergeAllowed": True}}},
+                    True,
+                ),
+            ]
+            for name, payload, expected in cases:
+                with self.subTest(case=name):
+                    repo_path = tmp_dir / f"{name}.json"
+                    out_json = tmp_dir / f"{name}.out.json"
+                    repo_path.write_text(json.dumps(payload), encoding="utf-8")
+                    rc = gate.main(
+                        [
+                            "--mode",
+                            "merge",
+                            "--metadata-json",
+                            str(meta_path),
+                            "--changed-files-file",
+                            str(files_path),
+                            "--repo-json",
+                            str(repo_path),
+                            "--output-json",
+                            str(out_json),
+                        ]
+                    )
+                    self.assertEqual(rc, 0)
+                    result = json.loads(out_json.read_text(encoding="utf-8"))
+                    self.assertIs(result["passed"], expected)
+
+            # Malformed or missing repo JSON fails closed and still exits 0.
+            malformed = tmp_dir / "malformed.json"
+            malformed.write_text("{bad", encoding="utf-8")
+            for name, repo_path in [
+                ("malformed", malformed),
+                ("missing", tmp_dir / "missing.json"),
+            ]:
+                with self.subTest(case=name):
+                    out_json = tmp_dir / f"{name}.out.json"
+                    rc = gate.main(
+                        [
+                            "--mode",
+                            "merge",
+                            "--metadata-json",
+                            str(meta_path),
+                            "--changed-files-file",
+                            str(files_path),
+                            "--repo-json",
+                            str(repo_path),
+                            "--output-json",
+                            str(out_json),
+                        ]
+                    )
+                    self.assertEqual(rc, 0)
+                    result = json.loads(out_json.read_text(encoding="utf-8"))
+                    self.assertFalse(result["passed"])
+                    self.assertTrue(
+                        any(
+                            "allow_squash_merge unavailable" in r
+                            for r in result["reasons"]
+                        )
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()
