@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.2.0](https://github.com/mhoofman/feenky/compare/v1.1.0...v1.2.0) (2026-12-31)
+
+
+### Added
+
+* **dependabot-agent:** require squash merges and gate on allow_squash_merge ([#13](https://github.com/mhoofman/feenky/issues/13)) ([@mhoofman](https://github.com/mhoofman)) ([402ad06](https://github.com/mhoofman/feenky/commit/402ad0663667567bc627e234b4300d69da4b9232))
+* **run-agy:** stream live progress logs via stream-json ([@mhoofman](https://github.com/mhoofman)) ([d62df18](https://github.com/mhoofman/feenky/commit/d62df188d75c172e19167b51c1ec43d6baaff5bf))
+
+
+### Fixed
+
+* **run-agy:** retry without --effort when model rejects it ([@mhoofman](https://github.com/mhoofman)) ([8969d26](https://github.com/mhoofman/feenky/commit/8969d26fb002992c9fdbe40fbbc2482853af843b))
+* **scout:** make effort and timeout configurable (default medium / 10m) ([@mhoofman](https://github.com/mhoofman)) ([3cdaa8b](https://github.com/mhoofman/feenky/commit/3cdaa8b45763bc70382383d6b4651ba164e261d2))
+
 ## [1.1.0](https://github.com/mhoofman/feenky/compare/v1.0.0...v1.1.0) (2026-12-27)
 
 
