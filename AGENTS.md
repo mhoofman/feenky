@@ -30,7 +30,7 @@ Run relevant checks locally before pushing or opening a PR:
 ## Git, PRs & GitHub Workflows
 
 - **Prefer `gh` CLI** (authenticated via `GH_TOKEN`) for GitHub PR, Actions, and release operations.
-- **Keep `main` history linear:** Merge PRs via rebase (`gh pr merge --rebase`).
+- **Keep `main` history linear:** Merge PRs via squash (`gh pr merge --squash`).
 - **Use Conventional Commit titles:** Prefix commits/PRs with `feat:`, `fix:`, `security:`, `perf:`, `refactor:`, `revert:`, `deps:`, `docs:`, `ci:`, `build:`, `test:`, `style:`, or `chore:` (append `!:` for breaking changes) so `release-please` classifies bumps and changelog sections accurately.
 - **Ask before destructive or release-affecting actions:** Confirm before rewriting git history, force-pushing, pushing `v*` release tags, or moving the floating `v1` tag.
 - **Zero-dependency Python:** Keep `scripts/` strictly Python 3 standard library only (no third-party pip packages) so caller runners require no pip installs.

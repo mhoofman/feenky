@@ -785,6 +785,17 @@ jobs:
           NON_DEP_COMMITS=$(git log --format='%an' "origin/${BASE_REF}..HEAD" | grep -cvx 'dependabot\[bot\]' || true)
           NON_DEP_COMMITS="${NON_DEP_COMMITS:-0}"
 
+          gh api "repos/${REPO}" > "${RUNNER_TEMP}/repo.json" 2>/dev/null || echo '{}' > "${RUNNER_TEMP}/repo.json"
+          if ! jq -e '(.allow_squash_merge | type == "boolean")' "${RUNNER_TEMP}/repo.json" >/dev/null 2>&1; then
+            REPO_OWNER="${REPO%%/*}"
+            REPO_NAME="${REPO#*/}"
+            gh api graphql \
+              -f query="query(\$owner:String!,\$name:String!){repository(owner:\$owner,name:\$name){squashMergeAllowed}}" \
+              -f owner="$REPO_OWNER" \
+              -f name="$REPO_NAME" \
+              > "${RUNNER_TEMP}/repo.json" 2>/dev/null || echo '{}' > "${RUNNER_TEMP}/repo.json"
+          fi
+
           python3 "$FEENKY_DIR/scripts/dependabot_gate.py" \
             --mode merge \
             --metadata-json "${RUNNER_TEMP}/metadata.json" \
@@ -792,6 +803,7 @@ jobs:
             --original-files-file "${RUNNER_TEMP}/original-files.txt" \
             --non-dependabot-commits "$NON_DEP_COMMITS" \
             --auto-merge-semver "$AUTO_MERGE_SEMVER" \
+            --repo-json "${RUNNER_TEMP}/repo.json" \
             --output-json "${RUNNER_TEMP}/gate.json"
 
           REASONS_FILE="${RUNNER_TEMP}/green-gate-reasons.txt"
@@ -895,6 +907,11 @@ jobs:
           GH_TOKEN: ${{ steps.app_token.outputs.token }}
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ steps.resolve.outputs.pr_number }}
+          BASE_REF: ${{ steps.resolve.outputs.base_ref }}
+          HEAD_REF: ${{ steps.resolve.outputs.head_ref }}
+          HEAD_SHA: ${{ steps.resolve.outputs.head_sha }}
+          BOT_NAME: ${{ steps.app_identity.outputs.bot_login }}
+          BOT_EMAIL: ${{ steps.app_identity.outputs.bot_email }}
           DRY_RUN: ${{ steps.resolve.outputs.dry_run }}
           RELEASE_LABEL: ${{ steps.resolve.outputs.release_label }}
           REMEDIATION_ATTEMPTS: ${{ steps.metadata.outputs.remediation_attempts }}
@@ -978,8 +995,8 @@ jobs:
           With \`AGENT_DRY_RUN=false\`, this run would:
           1. ${LABEL_PLAN}
           2. Approve PR #${PR_NUMBER}
-          3. Run \`gh pr merge ${PR_NUMBER} --rebase\`
-          4. Close superseded sibling Dependabot PRs and rebase stale ones via \`gh pr update-branch --rebase\`
+          3. Run \`gh pr merge ${PR_NUMBER} --squash\`
+          4. Close superseded sibling Dependabot PRs and rebase stale ones via \`git rebase\`
           EOF
           )"
             write_output "needs_escalation" "false"
@@ -994,52 +1011,84 @@ jobs:
             --body "Automated safety review passed (risk: ${RISK_LEVEL}, release_impact: ${RELEASE_IMPACT}, model: ${AGY_MODEL}). ${SUMMARY}"
 
           set +e
-          MERGE_OUT=$(gh pr merge "$PR_NUMBER" -R "$REPO" --rebase 2>&1)
+          MERGE_OUT=$(gh pr merge "$PR_NUMBER" -R "$REPO" --squash 2>&1)
           MERGE_RC=$?
           set -e
 
           if [[ "$MERGE_RC" -ne 0 ]]; then
-            if grep -qiE 'not mergeable|Base branch was modified|conflict|dirty|out of date' <<< "$MERGE_OUT"; then
-              echo "PR #${PR_NUMBER} cannot be rebased directly yet; attempting gh pr update-branch --rebase."
+            if grep -qiE 'not mergeable|Base branch was modified|conflict|dirty|out of date|out-of-date|not up to date|behind' <<< "$MERGE_OUT"; then
+              echo "PR #${PR_NUMBER} cannot be merged (--squash) directly yet; attempting local git rebase onto origin/${BASE_REF}."
               set +e
-              UPDATE_OUT=$(gh pr update-branch "$PR_NUMBER" -R "$REPO" --rebase 2>&1)
-              UPDATE_RC=$?
+              FETCH_OUT=$(git -C pr fetch origin "refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}" "refs/heads/${HEAD_REF}:refs/remotes/origin/${HEAD_REF}" 2>&1)
+              FETCH_RC=$?
               set -e
-
-              if [[ "$UPDATE_RC" -eq 0 ]]; then
-                echo "Rebased PR #${PR_NUMBER} via gh pr update-branch --rebase; waiting for re-triggered CI run."
-                write_output "needs_escalation" "false"
-                write_output "escalate_reason" ""
+              if [[ "$FETCH_RC" -ne 0 ]]; then
+                write_output "needs_escalation" "true"
+                write_output "escalate_reason" "git fetch before rebase failed (exit ${FETCH_RC}): ${FETCH_OUT}"
                 exit 0
               fi
 
-              if grep -qiE '422|conflict|cannot be rebased|could not be rebased|not mergeable|dirty' <<< "$UPDATE_OUT"; then
-                if [[ "${REMEDIATION_ATTEMPTS:-0}" -gt 0 ]]; then
-                  write_output "needs_escalation" "true"
-                  write_output "escalate_reason" "PR #${PR_NUMBER} has a merge conflict after ${REMEDIATION_ATTEMPTS} remediation attempt(s) and cannot be auto-rebased by Dependabot: ${UPDATE_OUT}"
+              set +e
+              UPDATE_OUT=$(git -C pr -c user.name="$BOT_NAME" -c user.email="$BOT_EMAIL" rebase "origin/${BASE_REF}" 2>&1)
+              UPDATE_RC=$?
+              set -e
+
+              if [[ "$UPDATE_RC" -ne 0 ]]; then
+                git -C pr rebase --abort >/dev/null 2>&1 || true
+                if grep -qiE 'conflict|could not apply|failed to merge|merge failed|patch failed' <<< "$UPDATE_OUT"; then
+                  if [[ "${REMEDIATION_ATTEMPTS:-0}" -gt 0 ]]; then
+                    write_output "needs_escalation" "true"
+                    write_output "escalate_reason" "PR #${PR_NUMBER} has a merge conflict after ${REMEDIATION_ATTEMPTS} remediation attempt(s) and cannot be auto-rebased by Dependabot: ${UPDATE_OUT}"
+                    exit 0
+                  fi
+
+                  echo "PR #${PR_NUMBER} has a merge conflict; yielding to Dependabot native auto-rebase (rebase-strategy: auto)."
+                  write_output "needs_escalation" "false"
+                  write_output "escalate_reason" ""
                   exit 0
                 fi
 
-                echo "PR #${PR_NUMBER} has a merge conflict; yielding to Dependabot native auto-rebase (rebase-strategy: auto)."
+                write_output "needs_escalation" "true"
+                write_output "escalate_reason" "git rebase onto origin/${BASE_REF} failed (exit ${UPDATE_RC}): ${UPDATE_OUT}"
+                exit 0
+              fi
+
+              NEW_HEAD_SHA=$(git -C pr rev-parse HEAD)
+              if [[ "$NEW_HEAD_SHA" == "$HEAD_SHA" ]]; then
+                write_output "needs_escalation" "true"
+                write_output "escalate_reason" "gh pr merge --squash failed and PR #${PR_NUMBER} is already up to date with origin/${BASE_REF}: ${MERGE_OUT}"
+                exit 0
+              fi
+
+              set +e
+              PUSH_OUT=$(git -C pr push --force-with-lease="refs/heads/${HEAD_REF}:${HEAD_SHA}" origin "HEAD:refs/heads/${HEAD_REF}" 2>&1)
+              PUSH_RC=$?
+              set -e
+
+              if [[ "$PUSH_RC" -eq 0 ]]; then
+                echo "Rebased PR #${PR_NUMBER} via local git rebase; waiting for re-triggered CI run."
                 write_output "needs_escalation" "false"
                 write_output "escalate_reason" ""
                 exit 0
               fi
 
               write_output "needs_escalation" "true"
-              write_output "escalate_reason" "gh pr update-branch --rebase failed (exit ${UPDATE_RC}): ${UPDATE_OUT}"
+              write_output "escalate_reason" "git push after rebase failed (exit ${PUSH_RC}): ${PUSH_OUT}"
               exit 0
             fi
             write_output "needs_escalation" "true"
-            write_output "escalate_reason" "gh pr merge --rebase failed (exit ${MERGE_RC}): ${MERGE_OUT}"
+            write_output "escalate_reason" "gh pr merge --squash failed (exit ${MERGE_RC}): ${MERGE_OUT}"
             exit 0
           fi
 
-          echo "Merged PR #${PR_NUMBER}; running sibling Dependabot PR cleanup."
+          echo "Merged PR #${PR_NUMBER} (--squash); running sibling Dependabot PR cleanup."
           python3 "$FEENKY_DIR/scripts/dependabot_sibling_cleanup.py" \
             --merged-pr "$PR_NUMBER" \
             --metadata-json "${RUNNER_TEMP}/metadata.json" \
-            --repo "$REPO" || echo "::warning::Sibling PR cleanup encountered a non-fatal error"
+            --repo "$REPO" \
+            --git-dir pr \
+            --bot-name "$BOT_NAME" \
+            --bot-email "$BOT_EMAIL" || echo "::warning::Sibling PR cleanup encountered a non-fatal error"
 
           write_output "needs_escalation" "false"
           write_output "escalate_reason" ""

@@ -173,6 +173,48 @@ def _check_control_plane(
     return (True, f"Protected control-plane path modified: {path}")
 
 
+def _load_json_dict(path: str | None) -> dict[str, Any] | None:
+    if not path:
+        return None
+    file_path = Path(path)
+    if not file_path.exists():
+        return None
+    raw = file_path.read_text(encoding="utf-8").strip()
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def extract_allow_squash_merge(
+    repo_settings: dict[str, Any] | None,
+) -> bool | None:
+    """Extract allow_squash_merge boolean from REST or GraphQL repo JSON."""
+    if not isinstance(repo_settings, dict):
+        return None
+
+    rest_val = repo_settings.get("allow_squash_merge")
+    if isinstance(rest_val, bool):
+        return rest_val
+
+    data = repo_settings.get("data")
+    if isinstance(data, dict):
+        repo = data.get("repository")
+        if isinstance(repo, dict):
+            nested_val = repo.get("squashMergeAllowed")
+            if isinstance(nested_val, bool):
+                return nested_val
+
+    flat_val = repo_settings.get("squashMergeAllowed")
+    if isinstance(flat_val, bool):
+        return flat_val
+
+    return None
+
+
 def evaluate(
     mode: str,
     metadata: dict[str, Any],
@@ -180,6 +222,8 @@ def evaluate(
     original_files: list[str] | None = None,
     non_dependabot_commits: int = 0,
     auto_merge_semver: str = "minor",
+    allow_squash_merge: bool | None = None,
+    require_squash_merge: bool = False,
 ) -> dict[str, Any]:
     reasons: list[str] = []
 
@@ -192,6 +236,18 @@ def evaluate(
             f"Invalid auto_merge_semver: {auto_merge_semver!r} "
             f"(expected one of {', '.join(VALID_SEMVER_MODES)})"
         )
+
+    if mode == "merge" and require_squash_merge:
+        if allow_squash_merge is False:
+            reasons.append(
+                "Repository does not allow squash merges (allow_squash_merge=false); "
+                "enable 'Allow squash merging' in repository settings"
+            )
+        elif allow_squash_merge is not True:
+            reasons.append(
+                "Could not verify that repository allows squash merges "
+                "(allow_squash_merge unavailable)"
+            )
 
     files = list(
         dict.fromkeys(norm for f in (changed_files or []) if (norm := normalize_path(f)))
@@ -312,6 +368,13 @@ def main(argv: list[str] | None = None) -> int:
         default="minor",
         help="Semver auto-merge policy: patch, minor (default), or llm",
     )
+    parser.add_argument(
+        "--repo-json",
+        help=(
+            "Optional path to repository settings JSON; when provided in merge mode, "
+            "verifies that squash merges are enabled"
+        ),
+    )
     parser.add_argument("--output-json", help="Write gate result JSON to PATH")
     parser.add_argument("--github-output", help="Append step outputs to PATH")
     args = parser.parse_args(argv)
@@ -322,6 +385,15 @@ def main(argv: list[str] | None = None) -> int:
         _read_lines(args.original_files_file) if args.original_files_file else None
     )
 
+    if args.repo_json:
+        require_squash_merge = True
+        allow_squash_merge = extract_allow_squash_merge(
+            _load_json_dict(args.repo_json)
+        )
+    else:
+        require_squash_merge = False
+        allow_squash_merge = None
+
     result = evaluate(
         mode=args.mode,
         metadata=metadata,
@@ -329,6 +401,8 @@ def main(argv: list[str] | None = None) -> int:
         original_files=original_files,
         non_dependabot_commits=args.non_dependabot_commits,
         auto_merge_semver=args.auto_merge_semver,
+        allow_squash_merge=allow_squash_merge,
+        require_squash_merge=require_squash_merge,
     )
 
     rendered = json.dumps(result, indent=2) + "\n"
