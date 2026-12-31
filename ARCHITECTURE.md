@@ -22,7 +22,7 @@ Rather than one monolithic prompt, Feenky operates through narrowly-scoped **hat
 | --- | --- | --- | --- |
 | **Janitor / Dependabot** | Tier 2 | Live (`.github/workflows/dependabot-agent.yml@v1`) | Baseline |
 | **Scout** | Tier 0 | Implemented (`.github/workflows/scout-agent.yml`, `schemas/scout-proposal.schema.json`) | Stage 2 (#3) |
-| **Builder & `@feenky` ChatOps** | Tier 1 / 0 | Planned (`feenky:approved` → PR; `@feenky plan` / `implement` / `fix-ci`) | Stage 3 (#4) |
+| **Builder & `@feenky` ChatOps** | Tier 1 / 0 | Implemented (`.github/workflows/implement-agent.yml`, `.github/workflows/chatops-agent.yml`, `schemas/chatops-plan.schema.json`) | Stage 3 (#4) |
 | **Reviewer & CI Autofix** | Tier 0 / 1 | Planned (advisory reviews + opt-in `feenky:autofix`) | Stage 4 (#5) |
 | **Fleet Steward** | Tier 0 | Planned (multi-repo rollout & weekly patrol digest) | Stage 5 (#6) |
 
@@ -30,12 +30,14 @@ Rather than one monolithic prompt, Feenky operates through narrowly-scoped **hat
 
 All gates live under `scripts/`, use Python 3 standard library only, always exit `0` with structured JSON output (and optional `--github-output`), and have `unittest` coverage under `scripts/tests/`:
 
-- **[`scripts/control_plane_gate.py`](scripts/control_plane_gate.py):** Shared immutable path protection blocking automated edits to `.github/**`, `.gemini/**`, `.claude/**`, `.cursor/**`, `.codex/**`, and agent instruction files (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `COPILOT.md`).
+- **[`scripts/control_plane_gate.py`](scripts/control_plane_gate.py):** Shared immutable path protection (with standalone CLI evaluation) blocking automated edits to `.github/**`, `.gemini/**`, `.claude/**`, `.cursor/**`, `.codex/**`, and agent instruction files (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `COPILOT.md`).
 - **[`scripts/actor_gate.py`](scripts/actor_gate.py):** Verifies triggering actor logins, bot restrictions, `author_association`, and issue `labeled`/`unlabeled` event provenance (fail-closed) to prevent prompt injection on public repos and ChatOps triggers.
 - **[`scripts/wip_gate.py`](scripts/wip_gate.py):** Enforces WIP caps on open `feenky:proposal` issues (default `3`) and open non-Dependabot Feenky PRs (default `1`) so quiet periods never accumulate stale PR queues.
 - **[`scripts/dependabot_gate.py`](scripts/dependabot_gate.py):** Dependabot-specific supply-chain gate built on `control_plane_gate.py` (squash-merge repository setting check, semver mode enforcement, and dynamic manifest/lockfile diff bounding).
 - **[`scripts/check_pr_checks.py`](scripts/check_pr_checks.py):** Aggregates GitHub Check Runs and Commit Statuses, deduplicating reruns and ignoring self-checks.
 - **[`scripts/scout_proposals.py`](scripts/scout_proposals.py):** Builds read-only Scout audit prompts (with `ROADMAP.md` non-goals and closed proposal comments for taste alignment), deduplicates proposals, and renders `feenky:proposal` issue bodies.
+- **[`scripts/chatops_parser.py`](scripts/chatops_parser.py):** Parses `@feenky plan`, `@feenky implement`, and `@feenky fix-ci` commands from GitHub comments while ignoring code fences and blockquotes and enforcing issue vs. PR context.
+- **[`scripts/builder_agent.py`](scripts/builder_agent.py):** Deterministic helpers for Builder and ChatOps workflows (authorized PR review/CI follow-up selection with bounded retries, fail-closed `feenky:approved` issue selection, Conventional Commit title formatting, prompt builders, and PR/plan renderers).
 - **[`actions/run-agy/action.yml`](actions/run-agy/action.yml):** Headless Antigravity CLI composite action enforcing clean working trees on read-only (`allow-edits: "false"`) runs.
 
 ## The "Compass" Convention (`ROADMAP.md`)
