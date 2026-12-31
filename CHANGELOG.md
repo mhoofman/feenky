@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.3.0](https://github.com/mhoofman/feenky/compare/v1.2.0...v1.3.0) (2026-12-31)
+
+
+### Added
+
+* **scout:** harden Free Tier runs with live retry logs, file tree, and read budget ([@mhoofman](https://github.com/mhoofman)) ([b3a35a6](https://github.com/mhoofman/feenky/commit/b3a35a6f03dcb087074f36eec4c945667001df30))
+
 ## [1.2.0](https://github.com/mhoofman/feenky/compare/v1.1.0...v1.2.0) (2026-12-31)
 
 
