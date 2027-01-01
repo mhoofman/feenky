@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.4.0](https://github.com/mhoofman/feenky/compare/v1.3.0...v1.4.0) (2027-01-01)
+
+
+### Added
+
+* add PR Reviewer and opt-in CI Autofix hats ([#5](https://github.com/mhoofman/feenky/issues/5)) ([#22](https://github.com/mhoofman/feenky/issues/22)) ([@mhoofman](https://github.com/mhoofman)) ([d3db0e4](https://github.com/mhoofman/feenky/commit/d3db0e40b5cbccab0c5f10df19a6be465a57559d))
+* **builder:** add Builder hat and [@feenky](https://github.com/feenky) ChatOps workflows ([#17](https://github.com/mhoofman/feenky/issues/17)) ([@mhoofman](https://github.com/mhoofman)) ([ab8a8ed](https://github.com/mhoofman/feenky/commit/ab8a8edac86950675aaba2272a3b0ee4363a9234))
+
+
+### Fixed
+
+* **builder:** handle single-page check-runs response in implement-agent ([#20](https://github.com/mhoofman/feenky/issues/20)) ([@mhoofman](https://github.com/mhoofman)) ([026b16c](https://github.com/mhoofman/feenky/commit/026b16ccd0c323f7941e57cb611546fcb427cfac))
+* **chatops:** omit [DRY RUN] banner on read-only [@feenky](https://github.com/feenky) plan comments ([#23](https://github.com/mhoofman/feenky/issues/23)) ([@mhoofman](https://github.com/mhoofman)) ([bb3414d](https://github.com/mhoofman/feenky/commit/bb3414de4a7915f0912338433127c27cfe3ef4ff))
+* **scout:** fetch latest closed proposal comments via single GraphQL query ([#24](https://github.com/mhoofman/feenky/issues/24)) ([@mhoofman](https://github.com/mhoofman)) ([acc25b0](https://github.com/mhoofman/feenky/commit/acc25b0a1c4baea11feb36619e9e1b130627e226))
+
 ## [1.3.0](https://github.com/mhoofman/feenky/compare/v1.2.0...v1.3.0) (2026-12-31)
 
 
