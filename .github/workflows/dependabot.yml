@@ -1,0 +1,46 @@
+name: Feenky Dependabot
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches:
+      - "dependabot/**"
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "Open Dependabot PR number to evaluate"
+        type: number
+        required: true
+      dry_run:
+        description: "Override AGENT_DRY_RUN repo variable ('true' or 'false'; blank uses repo var)"
+        type: string
+        required: false
+        default: ""
+      auto_merge_semver:
+        description: "Override AUTO_MERGE_SEMVER repo variable ('patch', 'minor', or 'llm'; blank uses repo var or minor)"
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  agent:
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+      issues: read
+      pull-requests: read
+      id-token: write
+    uses: ./.github/workflows/dependabot-agent.yml
+    with:
+      pr_number: ${{ format('{0}', inputs.pr_number || '') }}
+      dry_run: ${{ inputs.dry_run || '' }}
+      auto_merge_semver: ${{ inputs.auto_merge_semver || '' }}
+      release_label: "none"
+    secrets:
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}

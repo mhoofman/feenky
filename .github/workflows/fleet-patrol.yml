@@ -1,0 +1,132 @@
+name: Feenky Fleet Patrol
+
+on:
+  schedule:
+    - cron: "0 13 * * 1"
+  workflow_dispatch:
+    inputs:
+      repos:
+        description: "Comma-separated owner/repo list (blank uses FLEET_REPOS var or default portfolio)"
+        type: string
+        required: false
+        default: ""
+      dry_run:
+        description: "Preview digest without sending AWS SNS notification"
+        type: choice
+        options:
+          - "true"
+          - "false"
+        default: "true"
+      send_when_clean:
+        description: "Send SNS digest even when all repos are clear ('true' or 'false'; blank uses FLEET_PATROL_SEND_WHEN_CLEAN or 'true')"
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fleet-patrol
+  cancel-in-progress: false
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  patrol:
+    name: Weekly Fleet Patrol
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+
+      - name: Mint read-only GitHub App token across fleet
+        id: app_token
+        if: vars.APP_CLIENT_ID != ''
+        continue-on-error: true
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.APP_CLIENT_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          permission-contents: read
+          permission-issues: read
+          permission-pull-requests: read
+          permission-vulnerability-alerts: read
+
+      - name: Collect fleet health and render digest
+        id: patrol
+        env:
+          GH_TOKEN: ${{ steps.app_token.outputs.token || github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_REPOS: ${{ inputs.repos }}
+          VAR_REPOS: ${{ vars.FLEET_REPOS }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          VAR_DRY_RUN: ${{ vars.FLEET_PATROL_DRY_RUN }}
+          INPUT_SEND_WHEN_CLEAN: ${{ inputs.send_when_clean }}
+          VAR_SEND_WHEN_CLEAN: ${{ vars.FLEET_PATROL_SEND_WHEN_CLEAN }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+
+          REPOS="${INPUT_REPOS:-${VAR_REPOS:-mhoofman/feenky,mhoofman/playtubes,mhoofman/live_timing}}"
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            DRY_RUN="${INPUT_DRY_RUN:-true}"
+          else
+            DRY_RUN="${VAR_DRY_RUN:-false}"
+          fi
+          SEND_WHEN_CLEAN="${INPUT_SEND_WHEN_CLEAN:-${VAR_SEND_WHEN_CLEAN:-true}}"
+
+          python3 scripts/fleet_patrol.py collect \
+            --repos "$REPOS" \
+            --redact-private \
+            --dry-run "$DRY_RUN" \
+            --send-when-clean "$SEND_WHEN_CLEAN" \
+            --run-url "$RUN_URL" \
+            --public-summary-file "${RUNNER_TEMP}/fleet-public-summary.md" \
+            --sns-subject-file "${RUNNER_TEMP}/fleet-subject.txt" \
+            --sns-message-file "${RUNNER_TEMP}/fleet-sns.txt" \
+            --github-output "$GITHUB_OUTPUT"
+
+          cat "${RUNNER_TEMP}/fleet-public-summary.md"
+          cat "${RUNNER_TEMP}/fleet-public-summary.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Configure AWS credentials for SNS digest
+        id: aws_creds
+        if: steps.patrol.outputs.should_notify == 'true' && vars.AWS_NOTIFY_ROLE_ARN != '' && vars.SNS_TOPIC_ARN != ''
+        continue-on-error: true
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.AWS_NOTIFY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION || 'us-east-1' }}
+
+      - name: Publish weekly Fleet Patrol digest via AWS SNS
+        if: steps.patrol.outputs.should_notify == 'true' && vars.SNS_TOPIC_ARN != '' && steps.aws_creds.outcome == 'success'
+        continue-on-error: true
+        env:
+          SNS_TOPIC_ARN: ${{ vars.SNS_TOPIC_ARN }}
+        run: |
+          set -euo pipefail
+          SUBJECT=$(cat "${RUNNER_TEMP}/fleet-subject.txt")
+          aws sns publish \
+            --topic-arn "$SNS_TOPIC_ARN" \
+            --subject "$SUBJECT" \
+            --message "file://${RUNNER_TEMP}/fleet-sns.txt" > /dev/null
+          echo "Published Fleet Patrol digest via AWS SNS."
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "SNS delivery: sent." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Report SNS delivery status when skipped
+        if: steps.patrol.outputs.should_notify == 'true' && (vars.AWS_NOTIFY_ROLE_ARN == '' || vars.SNS_TOPIC_ARN == '')
+        run: |
+          echo "Skipping SNS publish: AWS_NOTIFY_ROLE_ARN and/or SNS_TOPIC_ARN repo variable not configured."
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "SNS delivery: skipped (configure \`AWS_NOTIFY_ROLE_ARN\` and \`SNS_TOPIC_ARN\` repository variables to enable private email digests)." >> "$GITHUB_STEP_SUMMARY"
