@@ -366,7 +366,6 @@ jobs:
           GH_TOKEN: ${{ steps.app_token.outputs.token || github.token }}
           REPO: ${{ github.repository }}
           ISSUE_NUMBER: ${{ needs.parse.outputs.issue_number }}
-          DRY_RUN: ${{ needs.parse.outputs.dry_run }}
           AGY_MODEL: ${{ steps.agy_plan.outputs.model-used }}
           STRUCTURED_JSON: ${{ steps.agy_plan.outputs.structured-output }}
         run: |
@@ -376,7 +375,7 @@ jobs:
             --structured-json "${RUNNER_TEMP}/plan-structured.json" \
             --issue-number "$ISSUE_NUMBER" \
             --model-used "$AGY_MODEL" \
-            --dry-run "$DRY_RUN" \
+            --dry-run false \
             --output-file "${RUNNER_TEMP}/plan-comment.md"
           gh issue comment "$ISSUE_NUMBER" -R "$REPO" --body-file "${RUNNER_TEMP}/plan-comment.md"
 
