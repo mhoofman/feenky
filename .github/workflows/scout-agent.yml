@@ -208,37 +208,33 @@ jobs:
         run: |
           set -euo pipefail
 
-          gh api "repos/${REPO}/issues?state=closed&labels=feenky:proposal&sort=updated&direction=desc&per_page=15" \
-            > "${RUNNER_TEMP}/closed-raw.json" 2>/dev/null || echo '[]' > "${RUNNER_TEMP}/closed-raw.json"
-
-          python3 - "$REPO" "${RUNNER_TEMP}/closed-raw.json" "${RUNNER_TEMP}/closed-proposals.json" <<'PY'
-          import json, subprocess, sys
-          from pathlib import Path
-
-          repo, src, dst = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3])
-          items = json.loads(src.read_text(encoding="utf-8"))
-          enriched = []
-          for item in items if isinstance(items, list) else []:
-              if not isinstance(item, dict) or "pull_request" in item:
-                  continue
-              num = item.get("number")
-              comments = []
-              if isinstance(num, int):
-                  res = subprocess.run(
-                      ["gh", "api", f"repos/{repo}/issues/{num}/comments?per_page=3"],
-                      text=True,
-                      capture_output=True,
-                  )
-                  if res.returncode == 0:
-                      try:
-                          loaded = json.loads(res.stdout)
-                          if isinstance(loaded, list):
-                              comments = loaded[-3:]
-                      except json.JSONDecodeError:
-                          pass
-              enriched.append({"number": num, "title": item.get("title", ""), "comments": comments})
-          dst.write_text(json.dumps(enriched), encoding="utf-8")
-          PY
+          REPO_OWNER="${REPO%%/*}"
+          REPO_NAME="${REPO#*/}"
+          # shellcheck disable=SC2016
+          QUERY='query($owner: String!, $name: String!) {
+            repository(owner: $owner, name: $name) {
+              issues(states: [CLOSED], labels: ["feenky:proposal"], orderBy: {field: UPDATED_AT, direction: DESC}, first: 15) {
+                nodes {
+                  number
+                  title
+                  comments(last: 3) {
+                    nodes {
+                      author { login }
+                      body
+                    }
+                  }
+                }
+              }
+            }
+          }'
+          if ! gh api graphql \
+            -f owner="$REPO_OWNER" \
+            -f name="$REPO_NAME" \
+            -f query="$QUERY" \
+            > "${RUNNER_TEMP}/closed-proposals.json" 2>/dev/null \
+            || ! jq -e 'type == "object"' "${RUNNER_TEMP}/closed-proposals.json" >/dev/null 2>&1; then
+            echo '[]' > "${RUNNER_TEMP}/closed-proposals.json"
+          fi
 
           git ls-files > "${RUNNER_TEMP}/file-tree.txt"
           git log -n 25 --oneline > "${RUNNER_TEMP}/git-log.txt"

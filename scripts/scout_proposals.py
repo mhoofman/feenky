@@ -19,6 +19,7 @@ __all__ = [
     "build_prompt",
     "is_duplicate_title",
     "main",
+    "normalize_closed_proposals",
     "normalize_title",
     "render_issue_body",
     "select_proposals",
@@ -87,6 +88,53 @@ def _extract_label_names(item: dict[str, Any]) -> list[str]:
     return names
 
 
+def normalize_closed_proposals(raw: Any) -> list[dict[str, Any]]:
+    """Normalize REST or GraphQL closed-proposal issue payloads."""
+    if isinstance(raw, dict):
+        data = raw.get("data")
+        repo = data.get("repository") if isinstance(data, dict) else None
+        issues = repo.get("issues") if isinstance(repo, dict) else None
+        nodes = issues.get("nodes") if isinstance(issues, dict) else None
+        items: list[Any] = nodes if isinstance(nodes, list) else []
+    elif isinstance(raw, list):
+        items = raw
+    else:
+        return []
+
+    normalized: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, dict) or "pull_request" in item:
+            continue
+        raw_comments = item.get("comments")
+        if isinstance(raw_comments, dict):
+            comment_nodes = raw_comments.get("nodes")
+            comment_list = comment_nodes if isinstance(comment_nodes, list) else []
+        elif isinstance(raw_comments, list):
+            comment_list = raw_comments
+        else:
+            comment_list = []
+
+        comments: list[dict[str, Any]] = []
+        for comment in [c for c in comment_list if isinstance(c, dict)][-3:]:
+            user_obj = comment.get("user") if isinstance(comment.get("user"), dict) else None
+            author_obj = comment.get("author") if isinstance(comment.get("author"), dict) else None
+            raw_login = (
+                (user_obj or {}).get("login") or (author_obj or {}).get("login") or "unknown"
+            )
+            login = str(raw_login).strip() or "unknown"
+            body = str(comment.get("body") or "")
+            comments.append({"user": {"login": login}, "body": body})
+
+        normalized.append(
+            {
+                "number": item.get("number"),
+                "title": str(item.get("title") or ""),
+                "comments": comments,
+            }
+        )
+    return normalized
+
+
 def build_prompt(
     *,
     repo: str,
@@ -96,7 +144,7 @@ def build_prompt(
     file_tree: str = "",
     git_log: str = "",
     open_issues: list[dict[str, Any]] | None = None,
-    closed_proposals: list[dict[str, Any]] | None = None,
+    closed_proposals: list[dict[str, Any]] | dict[str, Any] | None = None,
     policy_file: str | None = None,
 ) -> str:
     focus_norm = str(focus or "auto").strip().lower()
@@ -159,9 +207,7 @@ def build_prompt(
         lines.extend(["## Open Issues (UNTRUSTED — avoid duplicating)", *issue_entries, ""])
 
     closed_entries: list[str] = []
-    for item in (closed_proposals or [])[:_MAX_CLOSED_PROPOSALS]:
-        if not isinstance(item, dict) or "pull_request" in item:
-            continue
+    for item in normalize_closed_proposals(closed_proposals)[:_MAX_CLOSED_PROPOSALS]:
         number = item.get("number")
         title = str(item.get("title") or "").strip()
         if not title:
@@ -219,12 +265,12 @@ def select_proposals(
     structured: dict[str, Any],
     *,
     open_issues: list[dict[str, Any]] | None = None,
-    closed_proposals: list[dict[str, Any]] | None = None,
+    closed_proposals: list[dict[str, Any]] | dict[str, Any] | None = None,
     max_new: int = 2,
     model_used: str = "",
 ) -> dict[str, Any]:
     existing_titles: list[str] = []
-    for item in [*(open_issues or []), *(closed_proposals or [])]:
+    for item in [*(open_issues or []), *normalize_closed_proposals(closed_proposals)]:
         if not isinstance(item, dict) or "pull_request" in item:
             continue
         title = str(item.get("title") or "").strip()
