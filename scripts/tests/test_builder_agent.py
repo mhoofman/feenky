@@ -372,6 +372,63 @@ class TestBuilderAgent(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual(buf.getvalue().strip(), "feat: Add helper")
 
+    def test_render_plan_comment_dry_run_modes(self) -> None:
+        structured = {
+            "summary": "Simple change.",
+            "steps": ["Edit a.py", "Add test"],
+            "affected_files": ["scripts/a.py"],
+            "verification": ["make ci"],
+            "risks": ["Low risk"],
+            "open_questions": ["Any preference?"],
+            "control_plane_warning": True,
+            "estimated_effort": "small",
+        }
+
+        default_comment = builder_agent.render_plan_comment(
+            structured,
+            issue_number=42,
+            model_used="gemini-4-hydrogen",
+        )
+        self.assertIn("<!-- feenky:plan issue=42 -->", default_comment)
+        self.assertIn("### Implementation Plan", default_comment)
+        self.assertIn("[!WARNING]", default_comment)
+        self.assertIn("1. Edit a.py", default_comment)
+        self.assertNotIn("[DRY RUN]", default_comment)
+
+        dry_run_comment = builder_agent.render_plan_comment(
+            structured,
+            issue_number=42,
+            model_used="gemini-4-hydrogen",
+            dry_run=True,
+        )
+        self.assertIn("**`[DRY RUN]`**", dry_run_comment)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            structured_json = root / "structured.json"
+            out_md = root / "plan-comment.md"
+            structured_json.write_text(json.dumps(structured), encoding="utf-8")
+
+            rc = builder_agent.main(
+                [
+                    "render-plan-comment",
+                    "--structured-json",
+                    str(structured_json),
+                    "--issue-number",
+                    "42",
+                    "--model-used",
+                    "gemini-4-hydrogen",
+                    "--dry-run",
+                    "false",
+                    "--output-file",
+                    str(out_md),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            cli_comment = out_md.read_text(encoding="utf-8")
+            self.assertIn("<!-- feenky:plan issue=42 -->", cli_comment)
+            self.assertNotIn("[DRY RUN]", cli_comment)
+
 
 if __name__ == "__main__":
     unittest.main()
