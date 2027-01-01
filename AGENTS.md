@@ -12,7 +12,7 @@ Run relevant checks locally before pushing or opening a PR:
 
 - **Full local CI:** `make ci` (runs `test`, `validate`, and `lint` via @Makefile)
 - **Unit tests:** `make test` (`python3 -m unittest discover -s scripts/tests -v`)
-- **Validation:** `make validate` (runs @scripts/validate_repo.py for workflow/action YAML, JSON schemas, `bash -n`, and the `run-agy` structured JSON extractor smoke test)
+- **Validation:** `make validate` (runs @scripts/validate_repo.py for workflow/action YAML, third-party action SHA pinning, git-index executable modes on shebang scripts, JSON schemas, `bash -n`, and the `run-agy` structured JSON extractor smoke test)
 - **Linting:** `make lint` (`ruff check scripts/` configured via @pyproject.toml, `shellcheck .devcontainer/post-create.sh`, and `actionlint` ignoring the known upstream `job.workflow_repository`/`job.workflow_sha` false positive)
 - **Formatting:** `make format` (`ruff format scripts/`)
 
@@ -20,7 +20,7 @@ Run relevant checks locally before pushing or opening a PR:
 
 - @.github/workflows/ci.yml runs:
   - `test`: Python stdlib unit test suite (`make test`).
-  - `validate`: YAML/JSON syntax checks, `bash -n` on workflow and action scripts, and the `run-agy` structured JSON extractor smoke test (`make validate`).
+  - `validate`: YAML/JSON syntax checks, third-party action SHA pinning, git-index executable modes on shebang scripts (`EXE001` guard), `bash -n` on workflow and action scripts, and the `run-agy` structured JSON extractor smoke test (`make validate`).
   - `lint`: `ruff`, `shellcheck`, and `actionlint` (`make lint`).
   - `scan_secrets`: `gitleaks/gitleaks-action` on commit diffs (free on personal accounts; no `GITLEAKS_LICENSE` required).
   - `scan_iac`: `aquasecurity/trivy-action` (`scan-type: config`, `severity: CRITICAL,HIGH`) against Dockerfiles and config; inline `# trivy:ignore:<ID>` annotations are reserved for documented intentional exceptions.
@@ -34,6 +34,7 @@ Run relevant checks locally before pushing or opening a PR:
 - **Use Conventional Commit titles:** Prefix commits/PRs with `feat:`, `fix:`, `security:`, `perf:`, `refactor:`, `revert:`, `deps:`, `docs:`, `ci:`, `build:`, `test:`, `style:`, or `chore:` (append `!:` for breaking changes) so `release-please` classifies bumps and changelog sections accurately.
 - **Ask before destructive or release-affecting actions:** Confirm before rewriting git history, force-pushing, pushing `v*` release tags, or moving the floating `v1` tag.
 - **Zero-dependency Python:** Keep `scripts/` strictly Python 3 standard library only (no third-party pip packages) so caller runners require no pip installs.
+- **Executable script git modes (`EXE001`):** Because devcontainer / bind-mounted checkouts use `core.filemode=false`, `chmod +x` alone makes local `ruff check` pass while leaving newly added `#!/usr/bin/env python3` files under `scripts/` staged as `100644` (failing `EXE001` on Linux CI). Always stage new executable scripts with `git add --chmod=+x scripts/<file>.py` (or fix tracked ones with `git update-index --chmod=+x scripts/<file>.py`) and confirm `100755` via `git ls-files --stage` and `make validate`.
 - **Protect the control plane:** Never weaken immutable control-plane path protections (`scripts/control_plane_gate.py`, `scripts/dependabot_gate.py`) or read-only `agy` working-tree checks (`actions/run-agy/action.yml`).
 - **Dependabot triage:** Grouping rules live in @.github/dependabot.yml (weekly `github-actions` at `/` and `docker` at `/.devcontainer`). Sensitive paths requiring explicit human review are listed in @.github/CODEOWNERS.
 

@@ -50,10 +50,15 @@ __all__ = [
 APPROVED_LABEL = "feenky:approved"
 READY_LABEL = "feenky:ready"
 ESCALATION_LABELS = frozenset({"needs-human", "security:needs-human", "dependabot:needs-human"})
-FOLLOWUP_MARKERS = ("<!-- feenky:builder-followup", "<!-- feenky:fix-ci-attempt")
+FOLLOWUP_MARKERS = (
+    "<!-- feenky:builder-followup",
+    "<!-- feenky:fix-ci-attempt",
+    "<!-- feenky:ci-autofix-attempt",
+)
 _WATERMARK_MARKERS = (
     "<!-- feenky:builder-followup",
     "<!-- feenky:fix-ci-attempt",
+    "<!-- feenky:ci-autofix-attempt",
     "<!-- feenky:builder-opened",
 )
 READY_MARKER_PREFIX = "<!-- feenky:builder-ready"

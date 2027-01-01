@@ -10,8 +10,26 @@ import random
 from pathlib import Path
 from typing import Any
 
-DEFAULT_EXCLUDE_NAMES = {"dependabot agent", "agent", "dependabot-agent"}
+DEFAULT_EXCLUDE_NAMES = {
+    "dependabot agent",
+    "agent",
+    "dependabot-agent",
+    "feenky pr review",
+    "feenky pr review / feenky pr review",
+    "pr review agent",
+    "feenky ci autofix",
+    "feenky ci autofix / feenky ci autofix",
+    "ci autofix agent",
+}
+DEFAULT_EXCLUDE_SUFFIXES = (" / feenky pr review", " / feenky ci autofix")
 PASSING_CONCLUSIONS = {"success", "skipped", "neutral"}
+
+
+def _is_excluded_name(name: str, excluded: set[str]) -> bool:
+    lower = name.lower()
+    if lower in excluded:
+        return True
+    return any(lower.endswith(suffix) for suffix in DEFAULT_EXCLUDE_SUFFIXES)
 
 
 def _sort_key(item: dict[str, Any]) -> tuple[str, str, int]:
@@ -50,7 +68,7 @@ def evaluate(
         if not isinstance(run, dict):
             continue
         name = str(run.get("name") or "").strip()
-        if not name or name.lower() in excluded:
+        if not name or _is_excluded_name(name, excluded):
             continue
         prev = latest_runs.get(name)
         if prev is None or _sort_key(run) >= _sort_key(prev):
@@ -61,7 +79,7 @@ def evaluate(
         if not isinstance(status, dict):
             continue
         context = str(status.get("context") or "").strip()
-        if not context or context.lower() in excluded:
+        if not context or _is_excluded_name(context, excluded):
             continue
         prev = latest_statuses.get(context)
         if prev is None or _sort_key(status) >= _sort_key(prev):

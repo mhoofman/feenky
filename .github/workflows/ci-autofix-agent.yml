@@ -1,0 +1,674 @@
+name: CI Autofix Agent
+
+on:
+  workflow_call:
+    inputs:
+      pr_number:
+        description: "Open PR number with feenky:autofix label (required when caller uses workflow_dispatch)"
+        type: string
+        required: false
+        default: ""
+      dry_run:
+        description: "Override CI_AUTOFIX_DRY_RUN / AGENT_DRY_RUN repo var ('true' or 'false'; default: 'true')"
+        type: string
+        required: false
+        default: ""
+      allowed_actors:
+        description: "Comma-separated GitHub logins authorized to apply autofix label or dispatch (blank uses repo owner)"
+        type: string
+        required: false
+        default: ""
+      autofix_label:
+        description: "Opt-in label required on PRs (default: 'feenky:autofix')"
+        type: string
+        required: false
+        default: "feenky:autofix"
+      max_remediation_attempts:
+        description: "Override CI_AUTOFIX_MAX_ATTEMPTS / MAX_REMEDIATION_ATTEMPTS repo var (default: '1')"
+        type: string
+        required: false
+        default: ""
+      gemini_model:
+        description: "Override GEMINI_MODEL repo variable (blank uses repo var or 'gemini-4-hydrogen')"
+        type: string
+        required: false
+        default: ""
+      gemini_effort:
+        description: "Reasoning effort for agy (low, medium, high, xhigh; default: high)"
+        type: string
+        required: false
+        default: "high"
+      timeout:
+        description: "Per-model agy print timeout (default: 15m)"
+        type: string
+        required: false
+        default: "15m"
+      policy_file:
+        description: "Optional repo-relative markdown policy file injected into prompts"
+        type: string
+        required: false
+        default: ""
+      exclude_check_names:
+        description: "Optional comma-separated extra check/status names to ignore when aggregating PR checks"
+        type: string
+        required: false
+        default: ""
+      app_client_id:
+        description: "Override APP_CLIENT_ID repo variable for the GitHub App"
+        type: string
+        required: false
+        default: ""
+      aws_notify_role_arn:
+        description: "Optional AWS IAM role ARN for OIDC SNS notifications (overrides AWS_NOTIFY_ROLE_ARN var)"
+        type: string
+        required: false
+        default: ""
+      sns_topic_arn:
+        description: "Optional AWS SNS topic ARN for escalation notifications (overrides SNS_TOPIC_ARN var)"
+        type: string
+        required: false
+        default: ""
+      aws_region:
+        description: "Optional AWS region for SNS notifications (overrides AWS_REGION var or 'us-east-1')"
+        type: string
+        required: false
+        default: ""
+    secrets:
+      GEMINI_API_KEY:
+        description: "Google AI Studio GEMINI_API_KEY for headless agy"
+        required: true
+      APP_PRIVATE_KEY:
+        description: "GitHub App private key for bot authentication"
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  feenky-ci-autofix:
+    name: Feenky CI Autofix
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    concurrency:
+      group: feenky-ci-autofix
+      cancel-in-progress: false
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (
+        github.event.workflow_run.event == 'pull_request' &&
+        github.event.workflow_run.conclusion != 'success' &&
+        github.event.workflow_run.conclusion != 'cancelled' &&
+        github.event.workflow_run.conclusion != 'skipped' &&
+        github.event.workflow_run.head_repository.full_name == github.repository &&
+        !startsWith(github.event.workflow_run.head_branch, 'dependabot/')
+      )
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+      issues: read
+      pull-requests: read
+      id-token: write
+
+    steps:
+      - name: Fetch Feenky scripts and schemas
+        env:
+          WORKFLOW_REPO: ${{ job.workflow_repository }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          FEENKY_DIR="${RUNNER_TEMP}/feenky"
+          rm -rf "$FEENKY_DIR"
+          git init -q "$FEENKY_DIR"
+          git -C "$FEENKY_DIR" fetch -q --depth 1 "https://github.com/${WORKFLOW_REPO}.git" "$WORKFLOW_SHA"
+          git -C "$FEENKY_DIR" checkout -q FETCH_HEAD
+          echo "FEENKY_DIR=${FEENKY_DIR}" >> "$GITHUB_ENV"
+
+      - name: Checkout trusted default branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 1
+
+      - name: Evaluate opt-in label, actor gate, checks, and retry budget
+        id: preflight
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          WORKFLOW_NAME: ${{ github.workflow }}
+          REPO: ${{ github.repository }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          REPO_VISIBILITY: ${{ github.event.repository.visibility || '' }}
+          ACTOR: ${{ github.actor }}
+          ACTOR_TYPE: ${{ github.event.sender.type || '' }}
+          WR_PR_NUMBER: ${{ github.event.workflow_run.pull_requests[0].number || '' }}
+          WR_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch || '' }}
+          WR_HEAD_SHA: ${{ github.event.workflow_run.head_sha || '' }}
+          INPUT_PR_NUMBER: ${{ inputs.pr_number }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          INPUT_ALLOWED_ACTORS: ${{ inputs.allowed_actors }}
+          INPUT_AUTOFIX_LABEL: ${{ inputs.autofix_label }}
+          INPUT_MAX_ATTEMPTS: ${{ inputs.max_remediation_attempts }}
+          INPUT_POLICY_FILE: ${{ inputs.policy_file }}
+          INPUT_EXCLUDE_CHECK_NAMES: ${{ inputs.exclude_check_names }}
+          INPUT_AWS_NOTIFY_ROLE_ARN: ${{ inputs.aws_notify_role_arn }}
+          INPUT_SNS_TOPIC_ARN: ${{ inputs.sns_topic_arn }}
+          INPUT_AWS_REGION: ${{ inputs.aws_region }}
+          VAR_CI_AUTOFIX_DRY_RUN: ${{ vars.CI_AUTOFIX_DRY_RUN || '' }}
+          VAR_AGENT_DRY_RUN: ${{ vars.AGENT_DRY_RUN || 'true' }}
+          VAR_ALLOWED_ACTORS: ${{ vars.FEENKY_ALLOWED_ACTORS || '' }}
+          VAR_CI_AUTOFIX_MAX_ATTEMPTS: ${{ vars.CI_AUTOFIX_MAX_ATTEMPTS || '' }}
+          VAR_MAX_REMEDIATION_ATTEMPTS: ${{ vars.MAX_REMEDIATION_ATTEMPTS || '1' }}
+          VAR_AWS_NOTIFY_ROLE_ARN: ${{ vars.AWS_NOTIFY_ROLE_ARN || '' }}
+          VAR_SNS_TOPIC_ARN: ${{ vars.SNS_TOPIC_ARN || '' }}
+          VAR_AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
+        run: |
+          set -euo pipefail
+
+          DRY_RUN="${INPUT_DRY_RUN:-${VAR_CI_AUTOFIX_DRY_RUN:-$VAR_AGENT_DRY_RUN}}"
+          [[ -z "$DRY_RUN" ]] && DRY_RUN="true"
+
+          ALLOWED_ACTORS="${INPUT_ALLOWED_ACTORS:-$VAR_ALLOWED_ACTORS}"
+          AUTOFIX_LABEL="${INPUT_AUTOFIX_LABEL:-feenky:autofix}"
+          [[ -z "$AUTOFIX_LABEL" ]] && AUTOFIX_LABEL="feenky:autofix"
+
+          MAX_ATTEMPTS="${INPUT_MAX_ATTEMPTS:-${VAR_CI_AUTOFIX_MAX_ATTEMPTS:-$VAR_MAX_REMEDIATION_ATTEMPTS}}"
+          [[ -z "$MAX_ATTEMPTS" ]] && MAX_ATTEMPTS="1"
+
+          AWS_NOTIFY_ROLE_ARN="${INPUT_AWS_NOTIFY_ROLE_ARN:-$VAR_AWS_NOTIFY_ROLE_ARN}"
+          SNS_TOPIC_ARN="${INPUT_SNS_TOPIC_ARN:-$VAR_SNS_TOPIC_ARN}"
+          AWS_REGION="${INPUT_AWS_REGION:-$VAR_AWS_REGION}"
+          [[ -z "$AWS_REGION" ]] && AWS_REGION="us-east-1"
+
+          skip() {
+            local msg="$1"
+            echo "Skipping CI Autofix: ${msg}"
+            {
+              echo "### Feenky CI Autofix skipped"
+              echo ""
+              echo "$msg"
+            } >> "$GITHUB_STEP_SUMMARY"
+            {
+              echo "action=skip"
+              echo "dry_run=${DRY_RUN}"
+              echo "aws_notify_role_arn=${AWS_NOTIFY_ROLE_ARN}"
+              echo "sns_topic_arn=${SNS_TOPIC_ARN}"
+              echo "aws_region=${AWS_REGION}"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+
+          ACTOR_ARGS=(--repo-owner "$REPO_OWNER")
+          if [[ -n "$ALLOWED_ACTORS" ]]; then
+            ACTOR_ARGS+=(--allowed-actor "$ALLOWED_ACTORS")
+          fi
+
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            python3 "$FEENKY_DIR/scripts/actor_gate.py" \
+              --actor "$ACTOR" \
+              --actor-type "$ACTOR_TYPE" \
+              --repo-visibility "$REPO_VISIBILITY" \
+              "${ACTOR_ARGS[@]}" \
+              --output-json "${RUNNER_TEMP}/actor-gate.json"
+            cat "${RUNNER_TEMP}/actor-gate.json"
+            ACTOR_ALLOWED=$(jq -r '.allowed' "${RUNNER_TEMP}/actor-gate.json")
+            if [[ "$ACTOR_ALLOWED" != "true" ]]; then
+              ACTOR_REASONS=$(jq -r '.reasons | join("; ")' "${RUNNER_TEMP}/actor-gate.json")
+              echo "::error::Unauthorized actor: ${ACTOR_REASONS}"
+              exit 1
+            fi
+            if [[ -z "$INPUT_PR_NUMBER" ]]; then
+              echo "::error::pr_number input is required for workflow_dispatch"
+              exit 1
+            fi
+            PR_NUMBER="$INPUT_PR_NUMBER"
+          else
+            PR_NUMBER="$WR_PR_NUMBER"
+            if [[ -z "$PR_NUMBER" && -n "$WR_HEAD_BRANCH" ]]; then
+              PR_NUMBER=$(gh api "repos/${REPO}/pulls?state=open&head=${REPO_OWNER}:${WR_HEAD_BRANCH}" --jq '.[0].number // empty')
+            fi
+            if [[ -z "$PR_NUMBER" ]]; then
+              skip "No open PR found for branch ${WR_HEAD_BRANCH}"
+            fi
+          fi
+
+          PR_JSON="${RUNNER_TEMP}/pr.json"
+          if ! gh api "repos/${REPO}/pulls/${PR_NUMBER}" > "$PR_JSON"; then
+            if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+              echo "::error::Failed to fetch PR #${PR_NUMBER}"
+              exit 1
+            fi
+            skip "Could not fetch PR #${PR_NUMBER}"
+          fi
+
+          # Fast exit before expensive API pagination when workflow_run PR lacks opt-in label.
+          HAS_OPT_IN=$(jq -r --arg lbl "$AUTOFIX_LABEL" '[.labels[].name | ascii_downcase] | any(. == ($lbl | ascii_downcase))' "$PR_JSON")
+          if [[ "$EVENT_NAME" == "workflow_run" && "$HAS_OPT_IN" != "true" ]]; then
+            skip "PR #${PR_NUMBER} does not carry opt-in label '${AUTOFIX_LABEL}'"
+          fi
+
+          HEAD_SHA=$(jq -r '.head.sha // empty' "$PR_JSON")
+          if [[ -z "$HEAD_SHA" ]]; then
+            skip "PR #${PR_NUMBER} is missing head SHA"
+          fi
+
+          gh api --paginate "repos/${REPO}/commits/${HEAD_SHA}/check-runs?per_page=100" \
+            --jq '.check_runs' | jq -s 'add // []' > "${RUNNER_TEMP}/check-runs.json"
+          gh api "repos/${REPO}/commits/${HEAD_SHA}/status" \
+            > "${RUNNER_TEMP}/status.json" 2>/dev/null || echo '{"statuses":[]}' > "${RUNNER_TEMP}/status.json"
+
+          EXCLUDE_ARGS=(
+            --exclude-name "CI Autofix Agent"
+            --exclude-name "Feenky CI Autofix"
+            --exclude-name "PR Review Agent"
+            --exclude-name "Feenky PR Review"
+          )
+          if [[ -n "$WORKFLOW_NAME" ]]; then
+            EXCLUDE_ARGS+=(--exclude-name "$WORKFLOW_NAME")
+          fi
+          if [[ -n "$INPUT_EXCLUDE_CHECK_NAMES" ]]; then
+            IFS=',' read -r -a EXTRA_EXCLUDES <<< "$INPUT_EXCLUDE_CHECK_NAMES"
+            for name in "${EXTRA_EXCLUDES[@]}"; do
+              trimmed="$(echo "$name" | xargs)"
+              [[ -n "$trimmed" ]] && EXCLUDE_ARGS+=(--exclude-name "$trimmed")
+            done
+          fi
+
+          python3 "$FEENKY_DIR/scripts/check_pr_checks.py" \
+            --check-runs-json "${RUNNER_TEMP}/check-runs.json" \
+            --status-json "${RUNNER_TEMP}/status.json" \
+            "${EXCLUDE_ARGS[@]}" \
+            --output-json "${RUNNER_TEMP}/checks-summary.json"
+          cat "${RUNNER_TEMP}/checks-summary.json"
+
+          gh api --paginate "repos/${REPO}/issues/${PR_NUMBER}/comments?per_page=100" \
+            --jq '.' | jq -s 'add // []' > "${RUNNER_TEMP}/pr-comments.json"
+          gh api --paginate "repos/${REPO}/issues/${PR_NUMBER}/events?per_page=100" \
+            --jq '.' | jq -s 'add // []' > "${RUNNER_TEMP}/pr-events.json"
+
+          EVAL_ARGS=(
+            evaluate
+            --pr-json "$PR_JSON"
+            --checks-json "${RUNNER_TEMP}/checks-summary.json"
+            --comments-json "${RUNNER_TEMP}/pr-comments.json"
+            --events-json "${RUNNER_TEMP}/pr-events.json"
+            --repo "$REPO"
+            --max-attempts "$MAX_ATTEMPTS"
+            --required-label "$AUTOFIX_LABEL"
+            "${ACTOR_ARGS[@]}"
+            --output-json "${RUNNER_TEMP}/autofix-decision.json"
+          )
+          if [[ "$EVENT_NAME" == "workflow_run" && -n "$WR_HEAD_SHA" ]]; then
+            EVAL_ARGS+=(--expected-head-sha "$WR_HEAD_SHA")
+          fi
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            EVAL_ARGS+=(--ignore-escalation-labels)
+          fi
+
+          python3 "$FEENKY_DIR/scripts/ci_autofix.py" "${EVAL_ARGS[@]}"
+          cat "${RUNNER_TEMP}/autofix-decision.json"
+
+          ACTION=$(jq -r '.action' "${RUNNER_TEMP}/autofix-decision.json")
+          BASE_REF=$(jq -r '.base_ref // ""' "${RUNNER_TEMP}/autofix-decision.json")
+          HEAD_REF=$(jq -r '.head_ref // ""' "${RUNNER_TEMP}/autofix-decision.json")
+          PR_URL=$(jq -r '.pr_url // ""' "${RUNNER_TEMP}/autofix-decision.json")
+          ATTEMPTS=$(jq -r '.attempts // 0' "${RUNNER_TEMP}/autofix-decision.json")
+          FAILED_CHECKS=$(jq -r '(.failed_checks // []) | join(", ")' "${RUNNER_TEMP}/autofix-decision.json")
+          REASON=$(jq -r '.reason // ""' "${RUNNER_TEMP}/autofix-decision.json")
+
+          if [[ "$ACTION" == "skip" ]]; then
+            skip "$REASON"
+          fi
+
+          DELIM="AUTOFIX_${RANDOM}_${RANDOM}_$$"
+          {
+            echo "action=${ACTION}"
+            echo "pr_number=${PR_NUMBER}"
+            echo "base_ref=${BASE_REF}"
+            echo "head_ref=${HEAD_REF}"
+            echo "head_sha=${HEAD_SHA}"
+            echo "pr_url=${PR_URL}"
+            echo "attempts=${ATTEMPTS}"
+            echo "max_attempts=${MAX_ATTEMPTS}"
+            echo "dry_run=${DRY_RUN}"
+            echo "policy_file=${INPUT_POLICY_FILE}"
+            echo "aws_notify_role_arn=${AWS_NOTIFY_ROLE_ARN}"
+            echo "sns_topic_arn=${SNS_TOPIC_ARN}"
+            echo "aws_region=${AWS_REGION}"
+            echo "failed_checks<<${DELIM}"
+            printf '%s\n' "$FAILED_CHECKS"
+            echo "$DELIM"
+            echo "reason<<${DELIM}"
+            printf '%s\n' "$REASON"
+            echo "$DELIM"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Configure AWS credentials for optional SNS notifications
+        id: aws_creds
+        if: >-
+          steps.preflight.outputs.action != 'skip' &&
+          steps.preflight.outputs.dry_run != 'true' &&
+          steps.preflight.outputs.aws_notify_role_arn != '' &&
+          steps.preflight.outputs.sns_topic_arn != ''
+        continue-on-error: true
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ steps.preflight.outputs.aws_notify_role_arn }}
+          aws-region: ${{ steps.preflight.outputs.aws_region }}
+
+      - name: Mint GitHub App token
+        id: app_token
+        if: steps.preflight.outputs.action != 'skip'
+        continue-on-error: true
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ inputs.app_client_id || vars.APP_CLIENT_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-issues: write
+
+      - name: Verify GitHub App token and resolve bot identity
+        id: app_identity
+        if: steps.preflight.outputs.action != 'skip'
+        env:
+          APP_TOKEN: ${{ steps.app_token.outputs.token }}
+          APP_SLUG: ${{ steps.app_token.outputs.app-slug }}
+          APP_TOKEN_OUTCOME: ${{ steps.app_token.outcome }}
+        run: |
+          set -euo pipefail
+          if [[ "$APP_TOKEN_OUTCOME" != "success" || -z "$APP_TOKEN" || -z "$APP_SLUG" ]]; then
+            echo "::error::Failed to mint GitHub App token (outcome=${APP_TOKEN_OUTCOME})"
+            exit 1
+          fi
+          BOT_LOGIN="${APP_SLUG}[bot]"
+          BOT_USER_ID=$(GH_TOKEN="$APP_TOKEN" gh api "/users/${BOT_LOGIN}" --jq '.id' 2>/dev/null || true)
+          if [[ -z "$BOT_USER_ID" || ! "$BOT_USER_ID" =~ ^[0-9]+$ ]]; then
+            echo "::error::Failed to resolve numeric user ID for ${BOT_LOGIN}"
+            exit 1
+          fi
+          BOT_EMAIL="${BOT_USER_ID}+${BOT_LOGIN}@users.noreply.github.com"
+          echo "Authenticated as ${BOT_LOGIN} <${BOT_EMAIL}>"
+          {
+            echo "bot_login=${BOT_LOGIN}"
+            echo "bot_email=${BOT_EMAIL}"
+          } >> "$GITHUB_OUTPUT"
+
+      # -----------------------------------------------------------------------
+      # Branch 1 — Dry run summary and preview comment
+      # -----------------------------------------------------------------------
+      - name: Record dry-run plan
+        if: steps.preflight.outputs.action != 'skip' && steps.preflight.outputs.dry_run == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app_token.outputs.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ steps.preflight.outputs.pr_number }}
+          ACTION: ${{ steps.preflight.outputs.action }}
+          REASON: ${{ steps.preflight.outputs.reason }}
+        run: |
+          set -euo pipefail
+          {
+            echo "### Feenky CI Autofix [DRY RUN]"
+            echo ""
+            echo "- **Action:** \`${ACTION}\`"
+            echo "- **PR:** #${PR_NUMBER}"
+            echo "- **Reason:** ${REASON}"
+          } >> "$GITHUB_STEP_SUMMARY"
+          gh pr comment "$PR_NUMBER" -R "$REPO" \
+            --body "[DRY RUN] Feenky CI Autofix would execute \`${ACTION}\` on PR #${PR_NUMBER}: ${REASON}"
+
+      # -----------------------------------------------------------------------
+      # Branch 2 — Live Tier 1 bounded CI autofix
+      # -----------------------------------------------------------------------
+      - name: Checkout PR branch
+        if: steps.preflight.outputs.action == 'autofix' && steps.preflight.outputs.dry_run != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.preflight.outputs.head_sha }}
+          path: work
+          fetch-depth: 0
+          token: ${{ steps.app_token.outputs.token }}
+
+      - name: Collect failed CI logs and build autofix prompt
+        id: prepare
+        if: steps.preflight.outputs.action == 'autofix' && steps.preflight.outputs.dry_run != 'true'
+        working-directory: work
+        env:
+          GH_TOKEN: ${{ steps.app_token.outputs.token }}
+          WORKFLOW_NAME: ${{ github.workflow }}
+          REPO: ${{ github.repository }}
+          BASE_REF: ${{ steps.preflight.outputs.base_ref }}
+          HEAD_REF: ${{ steps.preflight.outputs.head_ref }}
+          HEAD_SHA: ${{ steps.preflight.outputs.head_sha }}
+          FAILED_CHECKS: ${{ steps.preflight.outputs.failed_checks }}
+          POLICY_FILE: ${{ steps.preflight.outputs.policy_file }}
+        run: |
+          set -euo pipefail
+          git fetch origin "refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
+          git fetch origin "refs/heads/${HEAD_REF}:refs/remotes/origin/${HEAD_REF}"
+          BEFORE_SHA=$(git rev-parse HEAD)
+
+          git diff --stat "origin/${BASE_REF}...HEAD" > "${RUNNER_TEMP}/diff-stat.txt"
+          git diff "origin/${BASE_REF}...HEAD" > "${RUNNER_TEMP}/pr-diff.txt"
+
+          RUNS_JSON="${RUNNER_TEMP}/failed-runs.json"
+          gh api "repos/${REPO}/actions/runs?head_sha=${HEAD_SHA}&per_page=30" \
+            | jq --arg wf_name "$WORKFLOW_NAME" '
+              [.workflow_runs[]
+                | select(.name != "CI Autofix Agent" and .name != "Feenky CI Autofix" and .name != "PR Review Agent" and .name != "Feenky PR Review" and .name != $wf_name and .status == "completed")
+              ]
+              | group_by(.name)
+              | map(sort_by(.created_at) | last)
+              | map(select(.conclusion == "failure" or .conclusion == "timed_out" or .conclusion == "action_required" or .conclusion == "startup_failure"))
+              | map({id, name, conclusion})
+            ' > "$RUNS_JSON" 2>/dev/null || echo '[]' > "$RUNS_JSON"
+
+          : > "${RUNNER_TEMP}/ci-failed-raw.log"
+          while IFS= read -r run_id; do
+            [[ -z "$run_id" ]] && continue
+            RUN_NAME=$(jq -r --argjson id "$run_id" '.[] | select(.id == $id) | .name' "$RUNS_JSON")
+            {
+              echo "=== Workflow: ${RUN_NAME} (run ${run_id}) ==="
+              gh api "repos/${REPO}/actions/runs/${run_id}/jobs" \
+                --jq '[.jobs[] | select(.conclusion != "success" and .conclusion != "skipped" and .conclusion != "neutral") | "\(.name) (\(.conclusion))"] | join(", ")' 2>/dev/null || true
+              gh run view "$run_id" --log-failed 2>/dev/null || echo "(no failed logs available)"
+              echo ""
+            } >> "${RUNNER_TEMP}/ci-failed-raw.log"
+          done < <(jq -r '.[].id' "$RUNS_JSON")
+
+          if [[ -s "${RUNNER_TEMP}/ci-failed-raw.log" ]]; then
+            tail -c 25000 "${RUNNER_TEMP}/ci-failed-raw.log" > "${RUNNER_TEMP}/ci-failed.log"
+          else
+            echo "(no failed GitHub Actions logs available)" > "${RUNNER_TEMP}/ci-failed.log"
+          fi
+
+          POLICY_ARGS=()
+          if [[ -n "$POLICY_FILE" ]]; then
+            POLICY_ARGS+=(--policy-file "$POLICY_FILE")
+          fi
+
+          # Always load trusted docs from default-branch checkout ($GITHUB_WORKSPACE).
+          python3 "$FEENKY_DIR/scripts/ci_autofix.py" build-prompt \
+            --repo "$REPO" \
+            --repo-root "$GITHUB_WORKSPACE" \
+            --pr-json "${RUNNER_TEMP}/pr.json" \
+            --diff-stat-file "${RUNNER_TEMP}/diff-stat.txt" \
+            --diff-file "${RUNNER_TEMP}/pr-diff.txt" \
+            --failed-checks "$FAILED_CHECKS" \
+            --ci-log-file "${RUNNER_TEMP}/ci-failed.log" \
+            "${POLICY_ARGS[@]}" \
+            --output-file "${RUNNER_TEMP}/autofix-prompt.txt"
+
+          echo "before_sha=${BEFORE_SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up repo runtimes via mise (best-effort)
+        if: steps.preflight.outputs.action == 'autofix' && steps.preflight.outputs.dry_run != 'true'
+        continue-on-error: true
+        uses: jdx/mise-action@a5ec3d509d64a7ab52a24d42140b1d69468bb72d # v5.7.1
+        env:
+          MISE_RUBY_COMPILE: "false"
+        with:
+          working_directory: work
+
+      - name: Run agy CI autofix
+        id: agy_autofix
+        if: steps.preflight.outputs.action == 'autofix' && steps.preflight.outputs.dry_run != 'true'
+        continue-on-error: true
+        uses: mhoofman/feenky/actions/run-agy@v1
+        with:
+          prompt-file: ${{ runner.temp }}/autofix-prompt.txt
+          model: ${{ inputs.gemini_model || vars.GEMINI_MODEL || 'gemini-4-hydrogen' }}
+          fallback-models: gemini-4-hydrogen,gemini-3.8-flash
+          effort: ${{ inputs.gemini_effort || 'high' }}
+          timeout: ${{ inputs.timeout || '15m' }}
+          allow-edits: "true"
+          working-directory: work
+          gemini-api-key: ${{ secrets.GEMINI_API_KEY }}
+          output-file: ${{ runner.temp }}/agy-autofix.json
+
+      - name: Validate with control-plane gate, commit, and push autofix
+        id: apply
+        if: steps.preflight.outputs.action == 'autofix' && steps.preflight.outputs.dry_run != 'true'
+        working-directory: work
+        env:
+          GH_TOKEN: ${{ steps.app_token.outputs.token }}
+          BOT_NAME: ${{ steps.app_identity.outputs.bot_login }}
+          BOT_EMAIL: ${{ steps.app_identity.outputs.bot_email }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ steps.preflight.outputs.pr_number }}
+          HEAD_REF: ${{ steps.preflight.outputs.head_ref }}
+          BEFORE_SHA: ${{ steps.prepare.outputs.before_sha }}
+          ATTEMPTS: ${{ steps.preflight.outputs.attempts }}
+          MAX_ATTEMPTS: ${{ steps.preflight.outputs.max_attempts }}
+          AGY_STATUS: ${{ steps.agy_autofix.outputs.status }}
+          AGY_MODEL: ${{ steps.agy_autofix.outputs.model-used }}
+          AGY_ERROR: ${{ steps.agy_autofix.outputs.error }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+
+          cleanup_and_escalate() {
+            local reason="$1"
+            local delim="AUTOFIX_ESC_${RANDOM}_${RANDOM}_$$"
+            git reset --hard "$BEFORE_SHA" >/dev/null 2>&1 || true
+            git clean -fd >/dev/null 2>&1 || true
+            {
+              echo "applied=false"
+              echo "escalate_reason<<${delim}"
+              printf '%s\n' "$reason"
+              echo "$delim"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+
+          if [[ -d .gemini ]] && ! git ls-files --error-unmatch .gemini >/dev/null 2>&1; then
+            rm -rf .gemini
+          fi
+
+          AGY_SUMMARY=""
+          if [[ -s "${RUNNER_TEMP}/agy-autofix.json" ]]; then
+            AGY_SUMMARY=$(jq -r '.response // empty' "${RUNNER_TEMP}/agy-autofix.json" 2>/dev/null | head -c 1500 || true)
+          fi
+          printf '%s\n' "$AGY_SUMMARY" > "${RUNNER_TEMP}/agy-summary.txt"
+
+          if [[ "$AGY_STATUS" != "SUCCESS" ]]; then
+            cleanup_and_escalate "Autonomous CI autofix failed (agy error: ${AGY_ERROR:-unknown})."
+          fi
+
+          {
+            git diff --name-only "$BEFORE_SHA"
+            git diff --name-only
+            git diff --cached --name-only
+            git ls-files --others --exclude-standard
+          } | sed '/^$/d' | sort -u > "${RUNNER_TEMP}/changed-files.txt"
+
+          if [[ ! -s "${RUNNER_TEMP}/changed-files.txt" ]]; then
+            cleanup_and_escalate "Autonomous CI autofix made no changes.${AGY_SUMMARY:+ Agent notes: ${AGY_SUMMARY}}"
+          fi
+
+          python3 "$FEENKY_DIR/scripts/control_plane_gate.py" \
+            --changed-files-file "${RUNNER_TEMP}/changed-files.txt" \
+            --output-json "${RUNNER_TEMP}/cp-gate.json"
+          cat "${RUNNER_TEMP}/cp-gate.json"
+
+          GATE_PASSED=$(jq -r '.passed' "${RUNNER_TEMP}/cp-gate.json")
+          if [[ "$GATE_PASSED" != "true" ]]; then
+            GATE_REASONS=$(jq -r '.reasons | join("; ")' "${RUNNER_TEMP}/cp-gate.json")
+            cleanup_and_escalate "CI autofix changes rejected by control-plane gate: ${GATE_REASONS}"
+          fi
+
+          git reset --soft "$BEFORE_SHA"
+          git config user.name "$BOT_NAME"
+          git config user.email "$BOT_EMAIL"
+          git add -A
+          git commit -m "fix: autofix CI failure on PR #${PR_NUMBER}"
+          NEW_SHA=$(git rev-parse HEAD)
+
+          if ! git push origin "HEAD:refs/heads/${HEAD_REF}"; then
+            cleanup_and_escalate "Failed to push autofix commit to '${HEAD_REF}' (branch may have advanced or be protected)."
+          fi
+
+          gh pr edit "$PR_NUMBER" -R "$REPO" --remove-label "feenky:ready" 2>/dev/null || true
+
+          NEXT_ATTEMPT=$(( ${ATTEMPTS:-0} + 1 ))
+          python3 "$FEENKY_DIR/scripts/ci_autofix.py" render-comment \
+            --kind applied \
+            --new-sha "$NEW_SHA" \
+            --changed-files-file "${RUNNER_TEMP}/changed-files.txt" \
+            --attempt-number "$NEXT_ATTEMPT" \
+            --max-attempts "$MAX_ATTEMPTS" \
+            --model-used "$AGY_MODEL" \
+            --agent-summary-file "${RUNNER_TEMP}/agy-summary.txt" \
+            --run-url "$RUN_URL" \
+            --output-file "${RUNNER_TEMP}/autofix-comment.md"
+          gh pr comment "$PR_NUMBER" -R "$REPO" --body-file "${RUNNER_TEMP}/autofix-comment.md"
+
+          {
+            echo "applied=true"
+            echo "escalate_reason="
+          } >> "$GITHUB_OUTPUT"
+
+      # -----------------------------------------------------------------------
+      # Branch 3 — Escalation (attempt cap exhausted, gate rejection, or error)
+      # -----------------------------------------------------------------------
+      - name: Escalate PR and send optional SNS notification
+        if: >-
+          steps.preflight.outputs.dry_run != 'true' &&
+          (
+            steps.preflight.outputs.action == 'escalate' ||
+            steps.apply.outputs.escalate_reason != ''
+          )
+        env:
+          GH_TOKEN: ${{ steps.app_token.outputs.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ steps.preflight.outputs.pr_number }}
+          PR_URL: ${{ steps.preflight.outputs.pr_url }}
+          PREFLIGHT_REASON: ${{ steps.preflight.outputs.reason }}
+          APPLY_REASON: ${{ steps.apply.outputs.escalate_reason }}
+          SNS_TOPIC_ARN: ${{ steps.preflight.outputs.sns_topic_arn }}
+          AWS_CREDS_OUTCOME: ${{ steps.aws_creds.outcome }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          REASON="${APPLY_REASON:-$PREFLIGHT_REASON}"
+          gh label create "needs-human" -R "$REPO" --color "fbca04" --description "Escalated for human judgment or intervention" --force >/dev/null 2>&1 || true
+          gh pr edit "$PR_NUMBER" -R "$REPO" --add-label "needs-human"
+
+          python3 "$FEENKY_DIR/scripts/ci_autofix.py" render-comment \
+            --kind escalated \
+            --reason "$REASON" \
+            --run-url "$RUN_URL" \
+            --output-file "${RUNNER_TEMP}/escalate-comment.md"
+          gh pr comment "$PR_NUMBER" -R "$REPO" --body-file "${RUNNER_TEMP}/escalate-comment.md"
+
+          if [[ -n "$SNS_TOPIC_ARN" && "$AWS_CREDS_OUTCOME" == "success" ]]; then
+            SUBJECT="[${REPO}] Action needed (needs-human): PR #${PR_NUMBER}"
+            aws sns publish \
+              --topic-arn "$SNS_TOPIC_ARN" \
+              --subject "${SUBJECT:0:99}" \
+              --message "$(printf '%s CI Autofix escalated PR #%s (needs-human)\n\nPR: %s\nRun: %s\n\nReason:\n%s' "$REPO" "$PR_NUMBER" "$PR_URL" "$RUN_URL" "$REASON")" \
+              || echo "::warning::Failed to publish SNS escalation notification"
+          fi

@@ -43,11 +43,40 @@ class TestBuilderAgent(unittest.TestCase):
             {"body": "<!-- feenky:builder-opened issue=1 -->\nOpened."},
             {"body": "<!-- feenky:builder-followup kind=review sha=111 -->\nUpdated."},
             {"body": "<!-- feenky:fix-ci-attempt sha=222 -->\nFixed CI."},
+            {"body": "<!-- feenky:ci-autofix-attempt sha=333 -->\nAutofixed CI."},
             {"body": "<!-- feenky:builder-ready sha=abc1234 -->\nGreen!"},
         ]
-        self.assertEqual(builder_agent.count_followup_attempts(comments), 2)
+        self.assertEqual(builder_agent.count_followup_attempts(comments), 3)
         self.assertTrue(builder_agent.has_ready_marker(comments, "abc1234"))
         self.assertFalse(builder_agent.has_ready_marker(comments, "def5678"))
+
+        # ci-autofix-attempt marker also acts as a feedback watermark.
+        older_review = [
+            {
+                "user": {"login": "mhoofman", "type": "User"},
+                "state": "CHANGES_REQUESTED",
+                "body": "Old feedback before autofix.",
+                "submitted_at": "2026-01-01T12:00:00Z",
+            }
+        ]
+        autofix_comment = [
+            {
+                "user": {"login": "feenky[bot]", "type": "Bot"},
+                "body": "<!-- feenky:ci-autofix-attempt sha=333 -->\nAutofixed.",
+                "created_at": "2026-01-01T13:00:00Z",
+            }
+        ]
+        self.assertEqual(
+            builder_agent.find_new_authorized_feedback(
+                _make_pr(10, head_sha="333"),
+                reviews=older_review,
+                review_comments=[],
+                issue_comments=autofix_comment,
+                head_committed_at="2026-01-01T11:00:00Z",
+                repo_owner="mhoofman",
+            ),
+            [],
+        )
 
     def test_find_new_authorized_feedback_filters_watermark_auth_and_chatops(self) -> None:
         pr = _make_pr(10, head_sha="aaa111")

@@ -75,8 +75,11 @@ class TestCheckPrChecks(unittest.TestCase):
             {"id": 1, "name": "Dependabot Agent", "status": "in_progress"},
             {"id": 2, "name": "agent", "status": "completed", "conclusion": "failure"},
             {"id": 3, "name": "dependabot-agent", "status": "queued"},
-            {"id": 4, "name": "custom-ignored", "status": "completed", "conclusion": "failure"},
-            {"id": 5, "name": "ci-build", "status": "completed", "conclusion": "success"},
+            {"id": 4, "name": "Feenky PR Review", "status": "in_progress"},
+            {"id": 5, "name": "pr_review / Feenky PR Review", "status": "completed", "conclusion": "failure"},
+            {"id": 6, "name": "ci_autofix / Feenky CI Autofix", "status": "completed", "conclusion": "failure"},
+            {"id": 7, "name": "custom-ignored", "status": "completed", "conclusion": "failure"},
+            {"id": 8, "name": "ci-build", "status": "completed", "conclusion": "success"},
         ]
         res = checks.evaluate(runs, exclude_names=["custom-ignored"])
         self.assertEqual(res["state"], "success")

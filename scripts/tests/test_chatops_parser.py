@@ -37,6 +37,11 @@ class TestChatOpsParser(unittest.TestCase):
         self.assertEqual(fix_ci["command"], "fix-ci")
         self.assertEqual(fix_ci["args"], "")
 
+        review = chatops_parser.parse_comment("@feenky review focus on security", is_pull_request=True)
+        self.assertTrue(review["valid"])
+        self.assertEqual(review["command"], "review")
+        self.assertEqual(review["args"], "focus on security")
+
     def test_ignores_code_fences_and_blockquotes(self) -> None:
         body = """\
 > @feenky implement
@@ -67,7 +72,7 @@ Just mentioning `@feenky plan` inline should not trigger.
         self.assertTrue(empty["matched"])
         self.assertFalse(empty["valid"])
         self.assertEqual(empty["command"], "")
-        self.assertIn("Supported commands: plan, implement, fix-ci.", empty["reason"])
+        self.assertIn("Supported commands: plan, implement, fix-ci, review.", empty["reason"])
 
         unknown = chatops_parser.parse_comment("@feenky deploy prod", is_pull_request=False)
         self.assertTrue(unknown["matched"])
@@ -96,6 +101,13 @@ Just mentioning `@feenky plan` inline should not trigger.
         self.assertEqual(
             fix_on_issue["reason"],
             "@feenky fix-ci can only be run on pull requests.",
+        )
+
+        review_on_issue = chatops_parser.parse_comment("@feenky review", is_pull_request=False)
+        self.assertFalse(review_on_issue["valid"])
+        self.assertEqual(
+            review_on_issue["reason"],
+            "@feenky review can only be run on pull requests.",
         )
 
     def test_args_truncated_and_cli_outputs(self) -> None:
