@@ -235,6 +235,216 @@ class TestScoutProposals(unittest.TestCase):
             self.assertEqual(len(plan["selected"]), 1)
             self.assertEqual(plan["selected"][0]["labels"], ["feenky:proposal", "process"])
 
+    def test_normalize_closed_proposals_graphql(self) -> None:
+        payload = {
+            "data": {
+                "repository": {
+                    "issues": {
+                        "nodes": [
+                            None,
+                            {
+                                "number": 15,
+                                "title": "Enforce action SHA pinning",
+                                "comments": {
+                                    "nodes": [
+                                        {"author": {"login": "alice"}, "body": "oldest"},
+                                        None,
+                                        {"author": {"login": "bob"}, "body": "second"},
+                                        {"author": None, "body": "ghost note"},
+                                        {"author": {"login": "feenky"}, "body": "closing note"},
+                                    ]
+                                },
+                            },
+                            {
+                                "number": 12,
+                                "title": "No comments yet",
+                                "comments": {"nodes": []},
+                            },
+                        ]
+                    }
+                }
+            }
+        }
+        normalized = scout_proposals.normalize_closed_proposals(payload)
+        self.assertEqual(
+            normalized,
+            [
+                {
+                    "number": 15,
+                    "title": "Enforce action SHA pinning",
+                    "comments": [
+                        {"user": {"login": "bob"}, "body": "second"},
+                        {"user": {"login": "unknown"}, "body": "ghost note"},
+                        {"user": {"login": "feenky"}, "body": "closing note"},
+                    ],
+                },
+                {
+                    "number": 12,
+                    "title": "No comments yet",
+                    "comments": [],
+                },
+            ],
+        )
+
+    def test_normalize_closed_proposals_invalid_inputs(self) -> None:
+        for bad in (
+            {"data": None},
+            {"data": {"repository": None}},
+            {"errors": [{"message": "boom"}]},
+            None,
+            "bad",
+        ):
+            with self.subTest(bad=bad):
+                self.assertEqual(scout_proposals.normalize_closed_proposals(bad), [])
+
+    def test_normalize_closed_proposals_legacy_rest(self) -> None:
+        rest_payload = [
+            {
+                "number": 99,
+                "title": "Skip PR",
+                "pull_request": {"url": "https://example.com"},
+                "comments": [{"user": {"login": "alice"}, "body": "ignore"}],
+            },
+            {
+                "number": 7,
+                "title": "Switch to GraphQL API",
+                "comments": [
+                    {"user": {"login": "mhoofman"}, "body": "Closing: out of scope."},
+                ],
+            },
+        ]
+        self.assertEqual(
+            scout_proposals.normalize_closed_proposals(rest_payload),
+            [
+                {
+                    "number": 7,
+                    "title": "Switch to GraphQL API",
+                    "comments": [
+                        {"user": {"login": "mhoofman"}, "body": "Closing: out of scope."},
+                    ],
+                }
+            ],
+        )
+
+    def test_graphql_closed_proposals_end_to_end(self) -> None:
+        graphql_payload = {
+            "data": {
+                "repository": {
+                    "issues": {
+                        "nodes": [
+                            {
+                                "number": 15,
+                                "title": "Enforce action SHA pinning",
+                                "comments": {
+                                    "nodes": [
+                                        {"author": {"login": "mhoofman"}, "body": "Looks good"},
+                                        {"author": None, "body": "Deleted user feedback"},
+                                    ]
+                                },
+                            }
+                        ]
+                    }
+                }
+            }
+        }
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            (root / "README.md").write_text("# Demo", encoding="utf-8")
+
+            prompt = scout_proposals.build_prompt(
+                repo="mhoofman/feenky",
+                repo_root=root,
+                closed_proposals=graphql_payload,
+            )
+            self.assertIn("#15 Enforce action SHA pinning", prompt)
+            self.assertIn("comment by @mhoofman: Looks good", prompt)
+            self.assertIn("comment by @unknown: Deleted user feedback", prompt)
+
+            selected = scout_proposals.select_proposals(
+                {
+                    "summary": "Check dedup",
+                    "proposals": [
+                        {
+                            "title": "Enforce action SHA pinning",
+                            "category": "process",
+                            "problem": "Dup",
+                            "proposal": "Should be dropped.",
+                            "affected_files": [],
+                            "effort": "small",
+                            "risk": "low",
+                            "autonomy_tier": "tier-1",
+                        }
+                    ],
+                },
+                closed_proposals=graphql_payload,
+            )
+            self.assertEqual(selected["selected"], [])
+            self.assertEqual(len(selected["dropped"]), 1)
+
+            closed_file = root / "closed.json"
+            closed_file.write_text(json.dumps(graphql_payload), encoding="utf-8")
+            prompt_out = root / "prompt.txt"
+            self.assertEqual(
+                scout_proposals.main(
+                    [
+                        "build-prompt",
+                        "--repo",
+                        "mhoofman/feenky",
+                        "--repo-root",
+                        str(root),
+                        "--closed-proposals-json",
+                        str(closed_file),
+                        "--output-file",
+                        str(prompt_out),
+                    ]
+                ),
+                0,
+            )
+            cli_prompt = prompt_out.read_text(encoding="utf-8")
+            self.assertIn("#15 Enforce action SHA pinning", cli_prompt)
+            self.assertIn("comment by @mhoofman: Looks good", cli_prompt)
+            self.assertIn("comment by @unknown: Deleted user feedback", cli_prompt)
+
+            structured = root / "structured.json"
+            structured.write_text(
+                json.dumps(
+                    {
+                        "summary": "One dup",
+                        "proposals": [
+                            {
+                                "title": "Enforce action SHA pinning",
+                                "category": "process",
+                                "problem": "Dup",
+                                "proposal": "Should be dropped.",
+                                "affected_files": [],
+                                "effort": "small",
+                                "risk": "low",
+                                "autonomy_tier": "tier-1",
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            plan_out = root / "plan.json"
+            self.assertEqual(
+                scout_proposals.main(
+                    [
+                        "prepare-issues",
+                        "--structured-json",
+                        str(structured),
+                        "--closed-proposals-json",
+                        str(closed_file),
+                        "--output-json",
+                        str(plan_out),
+                    ]
+                ),
+                0,
+            )
+            plan = json.loads(plan_out.read_text(encoding="utf-8"))
+            self.assertEqual(plan["selected"], [])
+            self.assertEqual(len(plan["dropped"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
