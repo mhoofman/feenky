@@ -4,10 +4,15 @@ This file is Feenky's own **Compass** (see [ARCHITECTURE.md](ARCHITECTURE.md)) g
 
 ## Approved Backlog
 
-- [#3](https://github.com/mhoofman/feenky/issues/3) — Stage 2: Verify the Scout hat (`scout-agent.yml`) via `workflow_dispatch` dry-run and live run on a real repo.
-- [#4](https://github.com/mhoofman/feenky/issues/4) — Stage 3: Build the Builder hat (`implement-agent.yml`) and `@feenky` ChatOps dispatcher (`chatops-agent.yml`).
-- [#5](https://github.com/mhoofman/feenky/issues/5) — Stage 4: Add PR Reviewer and opt-in CI Autofix hats.
-- [#6](https://github.com/mhoofman/feenky/issues/6) — Stage 5: Multi-repo rollout and Weekly Fleet Patrol (`playtubes`, `live_timing`, `feenky`, `puma-metrics`).
+Stages 1–5 of [#1](https://github.com/mhoofman/feenky/issues/1) are implemented:
+
+- [#2](https://github.com/mhoofman/feenky/issues/2) — Stage 1: Charter, hat architecture, and shared security gates (completed).
+- [#3](https://github.com/mhoofman/feenky/issues/3) — Stage 2: Scout hat (completed).
+- [#4](https://github.com/mhoofman/feenky/issues/4) — Stage 3: Builder hat and `@feenky` ChatOps dispatcher (completed).
+- [#5](https://github.com/mhoofman/feenky/issues/5) — Stage 4: PR Reviewer and opt-in CI Autofix hats (completed).
+- [#6](https://github.com/mhoofman/feenky/issues/6) — Stage 5: Multi-repo rollout and Weekly Fleet Patrol (completed).
+
+Ready for post-Stage-5 Scout proposals and approved follow-up work.
 
 ## Research Themes
 

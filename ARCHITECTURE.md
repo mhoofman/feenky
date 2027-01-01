@@ -24,7 +24,7 @@ Rather than one monolithic prompt, Feenky operates through narrowly-scoped **hat
 | **Scout** | Tier 0 | Implemented (`.github/workflows/scout-agent.yml`, `schemas/scout-proposal.schema.json`) | Stage 2 (#3) |
 | **Builder & `@feenky` ChatOps** | Tier 1 / 0 | Implemented (`.github/workflows/implement-agent.yml`, `.github/workflows/chatops-agent.yml`, `schemas/chatops-plan.schema.json`) | Stage 3 (#4) |
 | **Reviewer & CI Autofix** | Tier 0 / 1 | Implemented (`.github/workflows/pr-review-agent.yml`, `.github/workflows/ci-autofix-agent.yml`, `schemas/pr-review.schema.json`) | Stage 4 (#5) |
-| **Fleet Steward** | Tier 0 | Planned (multi-repo rollout & weekly patrol digest) | Stage 5 (#6) |
+| **Fleet Steward** | Tier 0 | Implemented — manual/summary-only (`.github/workflows/fleet-patrol.yml`, `scripts/fleet_patrol.py`) | Stage 5 (#6) |
 
 ## Shared Deterministic Guardrails
 
@@ -40,6 +40,7 @@ All gates live under `scripts/`, use Python 3 standard library only, always exit
 - **[`scripts/builder_agent.py`](scripts/builder_agent.py):** Deterministic helpers for Builder and ChatOps workflows (authorized PR review/CI follow-up selection with bounded retries, fail-closed `feenky:approved` issue selection, Conventional Commit title formatting, prompt builders, and PR/plan renderers).
 - **[`scripts/pr_review.py`](scripts/pr_review.py):** Deterministic helpers for the Tier 0 PR Reviewer hat (PR eligibility, CODEOWNERS matching, risk/label inspection, anti-noise prompt builder, strict schema validator, and sticky advisory comment renderer).
 - **[`scripts/ci_autofix.py`](scripts/ci_autofix.py):** Deterministic helpers for the opt-in Tier 1 CI Autofix hat (`feenky:autofix` label presence and fail-closed `actor_gate.py` label-event verification, fork/Dependabot exclusion, bounded retry counting, prompt builder, and comment renderers).
+- **[`scripts/fleet_patrol.py`](scripts/fleet_patrol.py):** Cross-repo Tier 0 health collector and summary renderer (open `needs-human` items, `feenky:proposal` queue, pinned `mhoofman/feenky` SHA drift, Dependabot PRs/alerts, unreleased commits since last `v*` tag) with fail-closed redaction of private repository details for on-demand Actions summary output (no SNS).
 - **[`actions/run-agy/action.yml`](actions/run-agy/action.yml):** Headless Antigravity CLI composite action enforcing clean working trees on read-only (`allow-edits: "false"`) runs.
 
 ## The "Compass" Convention (`ROADMAP.md`)
