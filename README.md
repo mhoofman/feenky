@@ -38,9 +38,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the full charter, hat model, autonomy
   - `CI_AUTOFIX_DRY_RUN` — optional override for opt-in CI Autofix (falls back to `AGENT_DRY_RUN`, then `"true"`).
   - `CI_AUTOFIX_MAX_ATTEMPTS` — optional override for opt-in CI Autofix retry cap (falls back to `MAX_REMEDIATION_ATTEMPTS`, then `"1"`).
   - `FEENKY_ALLOWED_ACTORS` — optional comma-separated GitHub logins authorized to trigger/approve Builder and `@feenky` ChatOps runs (defaults to repository owner).
-  - `FLEET_REPOS` — optional comma-separated `owner/repo` list for Weekly Fleet Patrol (default: `mhoofman/feenky,mhoofman/playtubes,mhoofman/live_timing`).
-  - `FLEET_PATROL_DRY_RUN` — `"false"` (default on `schedule`) or `"true"` to skip AWS SNS delivery on scheduled Fleet Patrol runs.
-  - `FLEET_PATROL_SEND_WHEN_CLEAN` — `"true"` (default) or `"false"` to skip SNS delivery when every scanned repo is clear.
+  - `FLEET_REPOS` — optional comma-separated `owner/repo` list for Fleet Patrol (default: `mhoofman/feenky,mhoofman/playtubes,mhoofman/live_timing`).
   - `AUTO_MERGE_SEMVER` — `"patch"`, `"minor"` (default), or `"llm"`.
   - `MAX_REMEDIATION_ATTEMPTS` — `"1"` (default).
   - `RELEASE_LABEL` — `"auto-release:patch"` (default; set `"none"` to disable). Applied only when `agy` returns `release_impact: "patch"`.
@@ -300,9 +298,9 @@ jobs:
       APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
 ```
 
-### 8. Weekly Fleet Patrol (Tier 0 Cross-Repo Digest)
+### 8. Fleet Patrol (Tier 0 Cross-Repo Summary)
 
-`.github/workflows/fleet-patrol.yml` runs weekly in `mhoofman/feenky` (`cron: "0 13 * * 1"`) using `scripts/fleet_patrol.py` to sweep configured repositories (`FLEET_REPOS`, defaulting to `mhoofman/feenky,mhoofman/playtubes,mhoofman/live_timing`) and report:
+`.github/workflows/fleet-patrol.yml` uses `scripts/fleet_patrol.py` to sweep configured repositories (`FLEET_REPOS`, defaulting to `mhoofman/feenky,mhoofman/playtubes,mhoofman/live_timing`) and render a summary table reporting:
 
 - Open `needs-human`, `dependabot:needs-human`, and `security:needs-human` PRs/issues
 - Open `feenky:proposal` issues awaiting approval
@@ -310,7 +308,7 @@ jobs:
 - Open Dependabot PRs and Dependabot security alert counts (when enabled)
 - Unreleased commits ahead of the latest stable `v*` tag
 
-Because `mhoofman/feenky` is public, private repository titles, item numbers, URLs, workflow filenames, and raw error details are **redacted** from public logs and `$GITHUB_STEP_SUMMARY` (`--redact-private`). Full digests are delivered exclusively via AWS SNS (`AWS_NOTIFY_ROLE_ARN`, `SNS_TOPIC_ARN`, `AWS_REGION`). To read across private repos, install the Feenky GitHub App with read-only `Contents`, `Issues`, `Pull requests`, and `Vulnerability alerts` access on each target repository.
+The weekly schedule and AWS SNS notifications are currently disabled; the workflow runs on-demand via `workflow_dispatch` and posts only the redacted summary table to `$GITHUB_STEP_SUMMARY`. Because `mhoofman/feenky` is public, private repository titles, item numbers, URLs, workflow filenames, and raw error details are **redacted** from public logs (`--redact-private`). To read across private repos, install the Feenky GitHub App with read-only `Contents`, `Issues`, `Pull requests`, and `Vulnerability alerts` access on each target repository.
 
 ### 9. Standalone `run-agy` Action
 

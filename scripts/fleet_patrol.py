@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Collect cross-repo Feenky Fleet Patrol health metrics and render digests."""
+"""Collect cross-repo Feenky Fleet Patrol health metrics and render summaries."""
 
 from __future__ import annotations
 
@@ -29,8 +29,6 @@ NEEDS_HUMAN_LABELS = frozenset(
     }
 )
 DEPENDABOT_LOGINS = frozenset({"dependabot[bot]", "app/dependabot"})
-MAX_SNS_MESSAGE_CHARS = 60000
-MAX_SNS_SUBJECT_CHARS = 99
 MAX_ISSUE_PAGES = 5
 
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
@@ -38,20 +36,6 @@ _SHA40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 _SEMVER_TAG_RE = re.compile(r"^v\d+\.\d+\.\d+$")
 _FLOATING_MAJOR_TAG_RE = re.compile(r"^v\d+$")
 _SEVERITY_KEYS = ("critical", "high", "medium", "low")
-
-
-def parse_bool(value: str | bool | None, default: bool = False) -> bool:
-    """Parse common boolean strings cleanly."""
-    if isinstance(value, bool):
-        return value
-    if value is None:
-        return default
-    norm = str(value).strip().lower()
-    if norm in {"1", "true", "yes", "on"}:
-        return True
-    if norm in {"0", "false", "no", "off"}:
-        return False
-    return default
 
 
 def parse_repos(raw: str) -> list[str]:
@@ -355,133 +339,10 @@ def _format_unreleased_cell(unreleased: dict[str, Any]) -> str:
     return f"+{ahead} ({tag})"
 
 
-def render_sns_digest(report: dict[str, Any], run_url: str = "") -> tuple[str, str]:
-    """Render full plain-text (subject, message) for private AWS SNS delivery."""
-    repos = report.get("repos") or []
-    total = len(repos)
-    attention = sum(1 for r in repos if r.get("needs_attention"))
-    errors = sum(1 for r in repos if r.get("access_error"))
-
-    if attention > 0:
-        subject = f"[Feenky Fleet Patrol] Weekly digest: {attention}/{total} repo(s) need attention"
-    else:
-        subject = f"[Feenky Fleet Patrol] Weekly digest: all {total} repo(s) clear"
-    subject = subject[:MAX_SNS_SUBJECT_CHARS]
-
-    latest_tag = report.get("latest_feenky_tag") or "unknown"
-    latest_sha = report.get("latest_feenky_sha") or ""
-    latest_display = f"{latest_tag} ({latest_sha[:7]})" if latest_sha else latest_tag
-    generated_at = report.get("generated_at") or ""
-
-    lines: list[str] = [
-        "Feenky Weekly Fleet Patrol Digest",
-        f"Generated: {generated_at}",
-        f"Latest Feenky release: {latest_display}",
-        f"Summary: {total} repo(s) scanned, {attention} need attention, {errors} access error(s)",
-    ]
-    if run_url:
-        lines.append(f"Run: {run_url}")
-    lines.append("")
-
-    for entry in repos:
-        repo = entry.get("repo", "unknown")
-        visibility = "private" if entry.get("private", True) else "public"
-        if entry.get("archived"):
-            lines.append(f"== {repo} ({visibility}, archived) ==")
-            lines.append("  Skipped (archived repository).")
-            lines.append("")
-            continue
-
-        lines.append(f"== {repo} ({visibility}) ==")
-        if entry.get("access_error"):
-            lines.append(f"  ACCESS ERROR: {entry['access_error']}")
-            lines.append("")
-            continue
-
-        if not entry.get("needs_attention"):
-            alerts = entry.get("security_alerts") or {}
-            unreleased = entry.get("unreleased") or {}
-            notes: list[str] = []
-            if alerts.get("status") != "ok":
-                notes.append(f"security alerts: {alerts.get('status')}")
-            if unreleased.get("latest_tag"):
-                notes.append(f"latest tag: {unreleased['latest_tag']}")
-            suffix = f" ({'; '.join(notes)})" if notes else ""
-            lines.append(f"  All clear.{suffix}")
-            lines.append("")
-            continue
-
-        needs_human = entry.get("needs_human") or []
-        if needs_human:
-            lines.append(f"  Needs Human ({len(needs_human)}):")
-            for item in needs_human:
-                kind = "PR" if item.get("kind") == "pr" else "Issue"
-                labels = ", ".join(item.get("labels") or [])
-                lines.append(
-                    f"    - #{item.get('number')} [{kind}] {item.get('title')} "
-                    f"({labels}) - {item.get('url')}"
-                )
-
-        proposals = entry.get("proposals") or []
-        if proposals:
-            lines.append(f"  Feenky Proposals ({len(proposals)}):")
-            for item in proposals:
-                status_note = " [approved]" if item.get("approved") else " [awaiting approval]"
-                lines.append(
-                    f"    - #{item.get('number')} {item.get('title')}{status_note} - "
-                    f"{item.get('url')}"
-                )
-
-        drifted = entry.get("drifted_refs") or []
-        if drifted:
-            lines.append(f"  Workflow Drift ({len(drifted)}):")
-            for ref in drifted:
-                comment_part = f" (# {ref['comment']})" if ref.get("comment") else ""
-                target_ver = ref.get("latest_tag") or ""
-                target_sha = (ref.get("latest_sha") or "")[:7]
-                arrow_target = f"@{target_sha} ({target_ver})" if target_sha else target_ver
-                lines.append(
-                    f"    - {ref.get('workflow_file')}: @{_short_ref(ref.get('ref', ''))}"
-                    f"{comment_part} -> {arrow_target}"
-                )
-
-        dependabot_prs = entry.get("dependabot_prs") or []
-        if dependabot_prs:
-            lines.append(f"  Open Dependabot PRs ({len(dependabot_prs)}):")
-            for item in dependabot_prs:
-                lines.append(f"    - #{item.get('number')} {item.get('title')} - {item.get('url')}")
-
-        alerts = entry.get("security_alerts") or {}
-        if alerts.get("status") == "ok" and alerts.get("count", 0) > 0:
-            sev = _format_severity_counts(alerts.get("by_severity") or {})
-            sev_part = f" ({sev})" if sev else ""
-            lines.append(f"  Open Security Alerts: {alerts['count']}{sev_part}")
-        elif alerts.get("status") in {"disabled", "forbidden", "error"}:
-            lines.append(f"  Open Security Alerts: {alerts['status']}")
-
-        unreleased = entry.get("unreleased") or {}
-        ahead = unreleased.get("commits_ahead")
-        tag = unreleased.get("latest_tag")
-        if unreleased.get("status") == "ok" and tag and (ahead or 0) > 0:
-            lines.append(f"  Unreleased Commits: {ahead} commit(s) ahead of {tag}")
-        elif unreleased.get("status") == "no_tags":
-            lines.append("  Unreleased Commits: no v* tags found")
-
-        lines.append("")
-
-    body = "\n".join(lines).rstrip() + "\n"
-    if len(body) > MAX_SNS_MESSAGE_CHARS:
-        suffix = "\n... (digest truncated due to SNS size limit)\n"
-        body = body[: MAX_SNS_MESSAGE_CHARS - len(suffix)] + suffix
-    return subject, body
-
-
 def render_public_summary(
     report: dict[str, Any],
     *,
     redact_private: bool = True,
-    dry_run: bool = False,
-    sns_status: str = "",
 ) -> str:
     """Render Markdown safe for public GitHub Actions logs and step summaries.
 
@@ -494,9 +355,8 @@ def render_public_summary(
     latest_sha = report.get("latest_feenky_sha") or ""
     latest_display = f"`{latest_tag}` (`{latest_sha[:7]}`)" if latest_sha else f"`{latest_tag}`"
 
-    heading = "### Feenky Fleet Patrol [DRY RUN]" if dry_run else "### Feenky Fleet Patrol"
     lines: list[str] = [
-        heading,
+        "### Feenky Fleet Patrol",
         "",
         f"Latest Feenky release: {latest_display}",
         "",
@@ -536,8 +396,7 @@ def render_public_summary(
         lines.extend(
             [
                 "",
-                "_Private repository titles and item details are redacted from public logs; "
-                "full details are delivered via AWS SNS._",
+                "_Private repository titles and item details are redacted from public logs._",
             ]
         )
 
@@ -579,7 +438,8 @@ def render_public_summary(
             )
         for item in entry.get("dependabot_prs") or []:
             bullets.append(
-                f"- Dependabot PR: [#{item.get('number')} {item.get('title')}]({item.get('url')})"
+                f"- Dependabot PR: [#{item.get('number')} {item.get('title')}]"
+                f"({item.get('url')})"
             )
         alerts = entry.get("security_alerts") or {}
         if alerts.get("status") == "ok" and alerts.get("count", 0) > 0:
@@ -601,9 +461,6 @@ def render_public_summary(
 
     if detail_sections:
         lines.extend(["", *detail_sections])
-
-    if sns_status:
-        lines.extend(["", f"SNS delivery: {sns_status}"])
 
     return "\n".join(lines) + "\n"
 
@@ -836,28 +693,19 @@ def _cmd_collect(args: argparse.Namespace) -> int:
     client = GitHubClient(token=token)
     report = collect_fleet_report(client, repos=repos, feenky_repo=args.feenky_repo)
 
-    dry_run = parse_bool(args.dry_run, default=False)
-    send_when_clean = parse_bool(args.send_when_clean, default=True)
     entries = report.get("repos") or []
     repos_scanned = len(entries)
     attention_count = sum(1 for r in entries if r.get("needs_attention"))
     repos_with_errors = sum(1 for r in entries if r.get("access_error"))
     has_attention = attention_count > 0
-    should_notify = (not dry_run) and (has_attention or send_when_clean)
 
-    subject, sns_body = render_sns_digest(report, run_url=args.run_url)
     public_summary = render_public_summary(
         report,
         redact_private=args.redact_private,
-        dry_run=dry_run,
     )
 
     if args.json_out:
         _write_text(args.json_out, json.dumps(report, indent=2) + "\n")
-    if args.sns_subject_file:
-        _write_text(args.sns_subject_file, subject + "\n")
-    if args.sns_message_file:
-        _write_text(args.sns_message_file, sns_body)
     if args.public_summary_file:
         _write_text(args.public_summary_file, public_summary)
     if args.github_output:
@@ -868,7 +716,6 @@ def _cmd_collect(args: argparse.Namespace) -> int:
                 "attention_count": attention_count,
                 "repos_with_errors": repos_with_errors,
                 "has_attention": str(has_attention).lower(),
-                "should_notify": str(should_notify).lower(),
                 "latest_feenky_tag": report.get("latest_feenky_tag") or "",
                 "latest_feenky_sha": report.get("latest_feenky_sha") or "",
             },
@@ -876,8 +723,7 @@ def _cmd_collect(args: argparse.Namespace) -> int:
 
     print(
         f"Fleet Patrol collected {repos_scanned} repo(s): "
-        f"{attention_count} need attention, {repos_with_errors} error(s), "
-        f"should_notify={str(should_notify).lower()}"
+        f"{attention_count} need attention, {repos_with_errors} error(s)"
     )
     return 0
 
@@ -886,7 +732,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Feenky Fleet Patrol collector & renderer")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    collect = subparsers.add_parser("collect", help="Collect fleet health and render digests")
+    collect = subparsers.add_parser("collect", help="Collect fleet health and render summary")
     collect.add_argument(
         "--repos",
         default=",".join(DEFAULT_FLEET_REPOS),
@@ -908,24 +754,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=True,
         help="Redact private repo titles/URLs/details from public summary (default: true)",
     )
-    collect.add_argument(
-        "--dry-run",
-        default="false",
-        help="'true' or 'false' (default: false)",
-    )
-    collect.add_argument(
-        "--send-when-clean",
-        default="true",
-        help="'true' or 'false' (default: true)",
-    )
-    collect.add_argument(
-        "--run-url",
-        default="",
-        help="Optional GitHub Actions run URL for SNS digest",
-    )
     collect.add_argument("--json-out", default="", help="Optional path for full JSON report")
-    collect.add_argument("--sns-subject-file", default="", help="Optional path for SNS subject")
-    collect.add_argument("--sns-message-file", default="", help="Optional path for SNS message")
     collect.add_argument(
         "--public-summary-file",
         default="",

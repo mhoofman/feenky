@@ -235,7 +235,6 @@ class TestRenderers(unittest.TestCase):
         summary = fleet_patrol.render_public_summary(
             self._sample_report(),
             redact_private=True,
-            dry_run=True,
         )
         # Private counts appear in table
         self.assertIn(
@@ -256,43 +255,14 @@ class TestRenderers(unittest.TestCase):
         self.assertIn("redacted from public logs", summary)
         self.assertIn("PUBLIC_ROADMAP_ITEM", summary)
 
-    def test_sns_digest_includes_full_details_and_truncates(self) -> None:
-        subject, body = fleet_patrol.render_sns_digest(
+    def test_public_summary_can_disable_redaction_when_requested(self) -> None:
+        summary = fleet_patrol.render_public_summary(
             self._sample_report(),
-            run_url="https://github.com/mhoofman/feenky/actions/runs/123",
+            redact_private=False,
         )
-        self.assertLessEqual(len(subject), fleet_patrol.MAX_SNS_SUBJECT_CHARS)
-        self.assertIn("2/2 repo(s) need attention", subject)
-        self.assertIn("TOP_SECRET_PRIVATE_ISSUE_TITLE", body)
-        self.assertIn("TOP_SECRET_DEPENDABOT_BUMP", body)
-        self.assertIn("secret-workflow.yml", body)
-        self.assertIn("v1.4.0", body)
-
-        huge_report = self._sample_report()
-        huge_report["repos"][1]["needs_human"][0]["title"] = "X" * (
-            fleet_patrol.MAX_SNS_MESSAGE_CHARS + 5000
-        )
-        _, huge_body = fleet_patrol.render_sns_digest(huge_report)
-        self.assertLessEqual(len(huge_body), fleet_patrol.MAX_SNS_MESSAGE_CHARS)
-        self.assertIn("truncated", huge_body)
-
-    def test_clean_fleet_subject(self) -> None:
-        report = {
-            "generated_at": "2027-01-01T00:00:00Z",
-            "latest_feenky_tag": "v1.4.0",
-            "latest_feenky_sha": SHA_V140,
-            "repos": [
-                fleet_patrol.evaluate_repo_snapshot(
-                    "mhoofman/feenky",
-                    repo_meta={"private": False, "archived": False, "default_branch": "main"},
-                    latest_tag="v1.4.0",
-                    commits_ahead=0,
-                )
-            ],
-        }
-        subject, body = fleet_patrol.render_sns_digest(report)
-        self.assertIn("all 1 repo(s) clear", subject)
-        self.assertIn("All clear.", body)
+        self.assertIn("TOP_SECRET_PRIVATE_ISSUE_TITLE", summary)
+        self.assertIn("secret-workflow.yml", summary)
+        self.assertNotIn("redacted from public logs", summary)
 
 
 class TestCollectCLI(unittest.TestCase):
@@ -330,8 +300,6 @@ class TestCollectCLI(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
             pub_file = tmp / "public.md"
-            subj_file = tmp / "subject.txt"
-            msg_file = tmp / "sns.txt"
             out_file = tmp / "gh_output.txt"
 
             with mock.patch.object(fleet_patrol.GitHubClient, "get_json", fake_get_json):
@@ -340,16 +308,9 @@ class TestCollectCLI(unittest.TestCase):
                         "collect",
                         "--repos",
                         "mhoofman/playtubes",
-                        "--dry-run",
-                        "false",
-                        "--send-when-clean",
-                        "false",
+                        "--redact-private",
                         "--public-summary-file",
                         str(pub_file),
-                        "--sns-subject-file",
-                        str(subj_file),
-                        "--sns-message-file",
-                        str(msg_file),
                         "--github-output",
                         str(out_file),
                     ]
@@ -358,33 +319,15 @@ class TestCollectCLI(unittest.TestCase):
             public_md = pub_file.read_text(encoding="utf-8")
             self.assertNotIn("PRIVATE_DO_NOT_LEAK", public_md)
             self.assertIn("mhoofman/playtubes", public_md)
-
-            sns_msg = msg_file.read_text(encoding="utf-8")
-            self.assertIn("PRIVATE_DO_NOT_LEAK", sns_msg)
-            self.assertIn("dependabot-agent.yml", sns_msg)
+            self.assertIn("redacted from public logs", public_md)
 
             gh_out = out_file.read_text(encoding="utf-8")
             self.assertIn("repos_scanned=1", gh_out)
             self.assertIn("attention_count=1", gh_out)
-            self.assertIn("should_notify=true", gh_out)
+            self.assertIn("repos_with_errors=0", gh_out)
+            self.assertIn("has_attention=true", gh_out)
             self.assertIn("latest_feenky_tag=v1.4.0", gh_out)
-
-            # Verify dry-run forces should_notify=false
-            dry_out = tmp / "dry_output.txt"
-            with mock.patch.object(fleet_patrol.GitHubClient, "get_json", fake_get_json):
-                rc_dry = fleet_patrol.main(
-                    [
-                        "collect",
-                        "--repos",
-                        "mhoofman/playtubes",
-                        "--dry-run",
-                        "true",
-                        "--github-output",
-                        str(dry_out),
-                    ]
-                )
-            self.assertEqual(rc_dry, 0)
-            self.assertIn("should_notify=false", dry_out.read_text(encoding="utf-8"))
+            self.assertNotIn("should_notify=", gh_out)
 
 
 if __name__ == "__main__":
