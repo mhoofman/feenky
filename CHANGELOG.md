@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.5.0](https://github.com/mhoofman/feenky/compare/v1.4.0...v1.5.0) (2027-01-01)
+
+
+### Added
+
+* **fleet-patrol:** add Weekly Fleet Patrol and dogfood Dependabot ([#6](https://github.com/mhoofman/feenky/issues/6)) ([#25](https://github.com/mhoofman/feenky/issues/25)) ([@mhoofman](https://github.com/mhoofman)) ([48ed785](https://github.com/mhoofman/feenky/commit/48ed7851aab3915733a2c592a08a6db922c4ae39))
+
 ## [1.4.0](https://github.com/mhoofman/feenky/compare/v1.3.0...v1.4.0) (2027-01-01)
 
 
