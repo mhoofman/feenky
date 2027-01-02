@@ -319,5 +319,52 @@ class TestDryRunResolution(unittest.TestCase):
         )
 
 
+@unittest.skipUnless(HAS_YAML, "PyYAML is required to inspect workflow YAML")
+class TestPrReviewAppTokenDeferral(unittest.TestCase):
+    REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+
+    def test_pr_review_defers_app_token_until_after_preflight_and_dry_run(self) -> None:
+        import yaml
+
+        workflow_path = self.REPO_ROOT / ".github/workflows/pr-review-agent.yml"
+        with workflow_path.open("r", encoding="utf-8") as fh:
+            data = yaml.safe_load(fh)
+
+        steps = data["jobs"]["feenky-pr-review"]["steps"]
+        by_id = {step["id"]: (idx, step) for idx, step in enumerate(steps) if "id" in step}
+        by_name = {step["name"]: (idx, step) for idx, step in enumerate(steps) if "name" in step}
+
+        preflight_idx, preflight = by_id["preflight"]
+        agy_review_idx, _ = by_id["agy_review"]
+        app_token_idx, app_token = by_id["app_token"]
+        publish_idx, publish = by_name["Validate and publish advisory PR review"]
+
+        # Preflight must use github.token and not depend on app_token.
+        self.assertEqual(preflight["env"].get("GH_TOKEN"), "${{ github.token }}")
+        self.assertNotIn("app_token", str(preflight))
+
+        # Ordering: preflight -> agy_review -> app_token -> publish.
+        self.assertLess(preflight_idx, agy_review_idx)
+        self.assertLess(agy_review_idx, app_token_idx)
+        self.assertEqual(publish_idx, app_token_idx + 1)
+
+        # App token minting must be gated on eligibility, non-dry-run, and client ID.
+        condition = " ".join(str(app_token.get("if", "")).split())
+        self.assertIn("steps.preflight.outputs.eligible == 'true'", condition)
+        self.assertIn("steps.preflight.outputs.dry_run != 'true'", condition)
+        self.assertIn("(inputs.app_client_id || vars.APP_CLIENT_ID) != ''", condition)
+        self.assertIs(app_token.get("continue-on-error"), True)
+
+        # Publish step preserves fallback token and captures mint outcome.
+        self.assertEqual(
+            publish["env"].get("GH_TOKEN"),
+            "${{ steps.app_token.outputs.token || github.token }}",
+        )
+        self.assertEqual(
+            publish["env"].get("APP_TOKEN_OUTCOME"),
+            "${{ steps.app_token.outcome }}",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
