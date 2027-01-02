@@ -9,7 +9,7 @@ on:
         required: false
         default: ""
       dry_run:
-        description: "Override DEPENDABOT_DRY_RUN repo variable ('true' or 'false'; blank uses repo var, deprecated AGENT_DRY_RUN, or 'true')"
+        description: "Override DEPENDABOT_DRY_RUN repo variable ('true' or 'false'; blank uses repo var or 'true')"
         type: string
         required: false
         default: ""
@@ -138,8 +138,7 @@ jobs:
           INPUT_AWS_NOTIFY_ROLE_ARN: ${{ inputs.aws_notify_role_arn }}
           INPUT_SNS_TOPIC_ARN: ${{ inputs.sns_topic_arn }}
           INPUT_AWS_REGION: ${{ inputs.aws_region }}
-          VAR_DEPENDABOT_DRY_RUN: ${{ vars.DEPENDABOT_DRY_RUN || '' }}
-          VAR_AGENT_DRY_RUN: ${{ vars.AGENT_DRY_RUN || '' }}
+          VAR_DRY_RUN: ${{ vars.DEPENDABOT_DRY_RUN || 'true' }}
           VAR_AUTO_MERGE_SEMVER: ${{ vars.AUTO_MERGE_SEMVER || 'minor' }}
           VAR_MAX_REMEDIATION_ATTEMPTS: ${{ vars.MAX_REMEDIATION_ATTEMPTS || '1' }}
           VAR_RELEASE_LABEL: ${{ vars.RELEASE_LABEL || 'auto-release:patch' }}
@@ -149,16 +148,8 @@ jobs:
         run: |
           set -euo pipefail
 
-          if [[ -n "$INPUT_DRY_RUN" ]]; then
-            DRY_RUN="$INPUT_DRY_RUN"
-          elif [[ -n "$VAR_DEPENDABOT_DRY_RUN" ]]; then
-            DRY_RUN="$VAR_DEPENDABOT_DRY_RUN"
-          elif [[ -n "$VAR_AGENT_DRY_RUN" ]]; then
-            echo "::warning::Repository variable AGENT_DRY_RUN is deprecated and will be removed in v2; rename it to DEPENDABOT_DRY_RUN."
-            DRY_RUN="$VAR_AGENT_DRY_RUN"
-          else
-            DRY_RUN="true"
-          fi
+          DRY_RUN="${INPUT_DRY_RUN:-$VAR_DRY_RUN}"
+          [[ -z "$DRY_RUN" ]] && DRY_RUN="true"
 
           AUTO_MERGE_SEMVER="${INPUT_AUTO_MERGE_SEMVER:-$VAR_AUTO_MERGE_SEMVER}"
           [[ -z "$AUTO_MERGE_SEMVER" ]] && AUTO_MERGE_SEMVER="minor"
