@@ -1,9 +1,11 @@
 import importlib.util
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 
@@ -364,6 +366,188 @@ class TestPrReviewAppTokenDeferral(unittest.TestCase):
             publish["env"].get("APP_TOKEN_OUTCOME"),
             "${{ steps.app_token.outcome }}",
         )
+
+
+@unittest.skipUnless(HAS_YAML, "PyYAML is required to inspect workflow YAML")
+class TestFailedCiLogCollection(unittest.TestCase):
+    REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+    WORKFLOWS = (
+        (
+            ".github/workflows/ci-autofix-agent.yml",
+            "feenky-ci-autofix",
+            "Checkout PR branch",
+            "prepare",
+            "Feenky CI Autofix",
+        ),
+        (
+            ".github/workflows/chatops-agent.yml",
+            "fix_ci",
+            "Checkout PR branch",
+            "prepare",
+            "Feenky ChatOps",
+        ),
+        (
+            ".github/workflows/implement-agent.yml",
+            "builder",
+            "Checkout repository working copy",
+            "prepare",
+            "Feenky Builder",
+        ),
+    )
+
+    def _load_workflow(self, rel_path: str) -> dict:
+        import yaml
+
+        workflow_path = self.REPO_ROOT / rel_path
+        with workflow_path.open("r", encoding="utf-8") as fh:
+            return yaml.safe_load(fh)
+
+    def _extract_log_collection_block(self, run_script: str) -> str:
+        match = re.search(
+            r"^[ \t]*warn_api_failure\(\) \{.*?"
+            r'echo "\(no failed GitHub Actions logs available\)" > "\$\{RUNNER_TEMP\}/ci-failed\.log"\n'
+            r"[ \t]*fi$",
+            run_script,
+            re.DOTALL | re.MULTILINE,
+        )
+        self.assertIsNotNone(match, "Could not find CI log collection block")
+        return textwrap.dedent(match.group(0))
+
+    def test_prepare_steps_use_github_token_with_actions_read(self) -> None:
+        for rel_path, job_name, checkout_name, prepare_id, _wf_name in self.WORKFLOWS:
+            with self.subTest(workflow=rel_path):
+                data = self._load_workflow(rel_path)
+                job = data["jobs"][job_name]
+                self.assertEqual(job["permissions"].get("actions"), "read")
+
+                steps = job["steps"]
+                prepare = next(s for s in steps if s.get("id") == prepare_id)
+                self.assertEqual(prepare["env"].get("GH_TOKEN"), "${{ github.token }}")
+
+                checkout = next(s for s in steps if s.get("name") == checkout_name)
+                self.assertEqual(
+                    checkout["with"].get("token"),
+                    "${{ steps.app_token.outputs.token }}",
+                )
+
+    def test_log_collection_happy_path_and_stderr_warnings(self) -> None:
+        if shutil.which("jq") is None:
+            self.skipTest("jq is required to run CI log collection shell block")
+
+        cases = [
+            (
+                "happy_path",
+                """#!/usr/bin/env bash
+set -euo pipefail
+if [[ "$1" == "api" && "$2" == *"/actions/runs?head_sha="* ]]; then
+  cat <<'EOF'
+{"workflow_runs":[{"id":42,"name":"CI","status":"completed","conclusion":"failure","created_at":"2027-01-01T00:00:00Z"}]}
+EOF
+elif [[ "$1" == "api" && "$2" == *"/actions/runs/42/jobs" ]]; then
+  echo "lint (failure)"
+elif [[ "$1" == "run" && "$2" == "view" && "$3" == "42" && "$4" == "-R" && "$5" == "mhoofman/feenky" && "$6" == "--log-failed" ]]; then
+  echo "E501 line too long"
+else
+  echo "unexpected gh invocation: $*" >&2
+  exit 2
+fi
+""",
+            ),
+            (
+                "runs_api_failure",
+                """#!/usr/bin/env bash
+set -euo pipefail
+if [[ "$1" == "api" && "$2" == *"/actions/runs?head_sha="* ]]; then
+  echo "gh: Resource not accessible by integration (HTTP 403)" >&2
+  exit 1
+fi
+echo "unexpected gh invocation: $*" >&2
+exit 2
+""",
+            ),
+            (
+                "jobs_and_log_failure",
+                """#!/usr/bin/env bash
+set -euo pipefail
+if [[ "$1" == "api" && "$2" == *"/actions/runs?head_sha="* ]]; then
+  cat <<'EOF'
+{"workflow_runs":[{"id":42,"name":"CI","status":"completed","conclusion":"failure","created_at":"2027-01-01T00:00:00Z"}]}
+EOF
+elif [[ "$1" == "api" && "$2" == *"/actions/runs/42/jobs" ]]; then
+  echo "jobs 500 error" >&2
+  exit 1
+elif [[ "$1" == "run" && "$2" == "view" && "$3" == "42" && "$4" == "-R" && "$5" == "mhoofman/feenky" && "$6" == "--log-failed" ]]; then
+  echo "logs 403 error" >&2
+  exit 1
+else
+  echo "unexpected gh invocation: $*" >&2
+  exit 2
+fi
+""",
+            ),
+        ]
+
+        for rel_path, job_name, _checkout_name, prepare_id, wf_name in self.WORKFLOWS:
+            data = self._load_workflow(rel_path)
+            prepare = next(
+                s for s in data["jobs"][job_name]["steps"] if s.get("id") == prepare_id
+            )
+            block = self._extract_log_collection_block(prepare["run"])
+
+            for name, gh_script in cases:
+                with self.subTest(workflow=rel_path, case=name), tempfile.TemporaryDirectory() as tmpdir:
+                    tmp = Path(tmpdir)
+                    bin_dir = tmp / "bin"
+                    runner_temp = tmp / "runner_temp"
+                    bin_dir.mkdir()
+                    runner_temp.mkdir()
+
+                    gh_stub = bin_dir / "gh"
+                    gh_stub.write_text(gh_script, encoding="utf-8")
+                    gh_stub.chmod(0o755)
+
+                    env = {
+                        **os.environ,
+                        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                        "RUNNER_TEMP": str(runner_temp),
+                        "REPO": "mhoofman/feenky",
+                        "HEAD_SHA": "abc1234",
+                        "WORKFLOW_NAME": wf_name,
+                    }
+                    res = subprocess.run(
+                        ["bash", "-euo", "pipefail", "-c", block],
+                        env=env,
+                        text=True,
+                        capture_output=True,
+                    )
+                    self.assertEqual(
+                        res.returncode, 0, msg=f"stdout={res.stdout}\nstderr={res.stderr}"
+                    )
+                    ci_log = (runner_temp / "ci-failed.log").read_text(encoding="utf-8")
+
+                    if name == "happy_path":
+                        self.assertNotIn("::warning::", res.stdout)
+                        self.assertIn("=== Workflow: CI (run 42) ===", ci_log)
+                        self.assertIn("lint (failure)", ci_log)
+                        self.assertIn("E501 line too long", ci_log)
+                    elif name == "runs_api_failure":
+                        self.assertIn("::warning::Failed to list GitHub Actions runs", res.stdout)
+                        self.assertIn("HTTP 403", res.stdout)
+                        self.assertEqual(ci_log, "(no failed GitHub Actions logs available)\n")
+                    else:
+                        self.assertIn(
+                            "::warning::Failed to fetch jobs for workflow run 42",
+                            res.stdout,
+                        )
+                        self.assertIn("jobs 500 error", res.stdout)
+                        self.assertIn(
+                            "::warning::Failed to fetch failed logs for workflow run 42",
+                            res.stdout,
+                        )
+                        self.assertIn("logs 403 error", res.stdout)
+                        self.assertIn("=== Workflow: CI (run 42) ===", ci_log)
+                        self.assertIn("(no failed logs available)", ci_log)
+                        self.assertNotIn("::warning::", ci_log)
 
 
 if __name__ == "__main__":
