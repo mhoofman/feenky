@@ -979,7 +979,7 @@ jobs:
         if: steps.preflight.outputs.proceed == 'true'
         working-directory: work
         env:
-          GH_TOKEN: ${{ steps.app_token.outputs.token }}
+          GH_TOKEN: ${{ github.token }}
           WORKFLOW_NAME: ${{ github.workflow }}
           REPO: ${{ github.repository }}
           BASE_REF: ${{ steps.preflight.outputs.base_ref }}
@@ -997,9 +997,25 @@ jobs:
           git diff --stat "origin/${BASE_REF}...HEAD" > "${RUNNER_TEMP}/diff-stat.txt"
           git diff "origin/${BASE_REF}...HEAD" > "${RUNNER_TEMP}/pr-diff.txt"
 
+          warn_api_failure() {
+            local context="$1"
+            local err_file="$2"
+            local err_msg=""
+            if [[ -s "$err_file" ]]; then
+              err_msg=$(head -c 500 "$err_file" | tr '\r\n' '  ' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+            fi
+            if [[ -n "$err_msg" ]]; then
+              echo "::warning::${context}: ${err_msg}"
+            else
+              echo "::warning::${context}"
+            fi
+          }
+
+          RUNS_RAW="${RUNNER_TEMP}/actions-runs-raw.json"
+          RUNS_ERR="${RUNNER_TEMP}/actions-runs.err"
           RUNS_JSON="${RUNNER_TEMP}/failed-runs.json"
-          gh api "repos/${REPO}/actions/runs?head_sha=${HEAD_SHA}&per_page=30" \
-            | jq --arg wf_name "$WORKFLOW_NAME" '
+          if gh api "repos/${REPO}/actions/runs?head_sha=${HEAD_SHA}&per_page=30" > "$RUNS_RAW" 2> "$RUNS_ERR"; then
+            if ! jq --arg wf_name "$WORKFLOW_NAME" '
               [.workflow_runs[]
                 | select(.name != "ChatOps Agent" and .name != "Feenky ChatOps" and .name != $wf_name and .status == "completed")
               ]
@@ -1007,17 +1023,44 @@ jobs:
               | map(sort_by(.created_at) | last)
               | map(select(.conclusion == "failure" or .conclusion == "timed_out" or .conclusion == "action_required" or .conclusion == "startup_failure"))
               | map({id, name, conclusion})
-            ' > "$RUNS_JSON" 2>/dev/null || echo '[]' > "$RUNS_JSON"
+            ' "$RUNS_RAW" > "$RUNS_JSON" 2> "$RUNS_ERR"; then
+              warn_api_failure "Failed to parse GitHub Actions runs response for ${HEAD_SHA}" "$RUNS_ERR"
+              echo '[]' > "$RUNS_JSON"
+            fi
+          else
+            warn_api_failure "Failed to list GitHub Actions runs for ${HEAD_SHA}" "$RUNS_ERR"
+            echo '[]' > "$RUNS_JSON"
+          fi
 
           : > "${RUNNER_TEMP}/ci-failed-raw.log"
           while IFS= read -r run_id; do
             [[ -z "$run_id" ]] && continue
             RUN_NAME=$(jq -r --argjson id "$run_id" '.[] | select(.id == $id) | .name' "$RUNS_JSON")
+
+            JOBS_ERR="${RUNNER_TEMP}/actions-jobs.err"
+            JOBS_OUT=""
+            if ! JOBS_OUT=$(gh api "repos/${REPO}/actions/runs/${run_id}/jobs" \
+              --jq '[.jobs[] | select(.conclusion != "success" and .conclusion != "skipped" and .conclusion != "neutral") | "\(.name) (\(.conclusion))"] | join(", ")' \
+              2> "$JOBS_ERR"); then
+              warn_api_failure "Failed to fetch jobs for workflow run ${run_id}" "$JOBS_ERR"
+              JOBS_OUT=""
+            fi
+
+            LOG_OUT="${RUNNER_TEMP}/run-${run_id}-failed.log"
+            LOG_ERR="${RUNNER_TEMP}/actions-log.err"
+            if ! gh run view "$run_id" -R "$REPO" --log-failed > "$LOG_OUT" 2> "$LOG_ERR"; then
+              warn_api_failure "Failed to fetch failed logs for workflow run ${run_id}" "$LOG_ERR"
+              echo "(no failed logs available)" > "$LOG_OUT"
+            elif [[ ! -s "$LOG_OUT" ]]; then
+              echo "(no failed logs available)" > "$LOG_OUT"
+            fi
+
             {
               echo "=== Workflow: ${RUN_NAME} (run ${run_id}) ==="
-              gh api "repos/${REPO}/actions/runs/${run_id}/jobs" \
-                --jq '[.jobs[] | select(.conclusion != "success" and .conclusion != "skipped" and .conclusion != "neutral") | "\(.name) (\(.conclusion))"] | join(", ")' 2>/dev/null || true
-              gh run view "$run_id" --log-failed 2>/dev/null || echo "(no failed logs available)"
+              if [[ -n "$JOBS_OUT" ]]; then
+                echo "$JOBS_OUT"
+              fi
+              cat "$LOG_OUT"
               echo ""
             } >> "${RUNNER_TEMP}/ci-failed-raw.log"
           done < <(jq -r '.[].id' "$RUNS_JSON")
