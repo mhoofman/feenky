@@ -9,7 +9,7 @@ on:
         required: false
         default: ""
       dry_run:
-        description: "Override AGENT_DRY_RUN repo variable ('true' or 'false'; blank uses repo var or 'true')"
+        description: "Override DEPENDABOT_DRY_RUN repo variable ('true' or 'false'; blank uses repo var, deprecated AGENT_DRY_RUN, or 'true')"
         type: string
         required: false
         default: ""
@@ -138,7 +138,8 @@ jobs:
           INPUT_AWS_NOTIFY_ROLE_ARN: ${{ inputs.aws_notify_role_arn }}
           INPUT_SNS_TOPIC_ARN: ${{ inputs.sns_topic_arn }}
           INPUT_AWS_REGION: ${{ inputs.aws_region }}
-          VAR_DRY_RUN: ${{ vars.AGENT_DRY_RUN || 'true' }}
+          VAR_DEPENDABOT_DRY_RUN: ${{ vars.DEPENDABOT_DRY_RUN || '' }}
+          VAR_AGENT_DRY_RUN: ${{ vars.AGENT_DRY_RUN || '' }}
           VAR_AUTO_MERGE_SEMVER: ${{ vars.AUTO_MERGE_SEMVER || 'minor' }}
           VAR_MAX_REMEDIATION_ATTEMPTS: ${{ vars.MAX_REMEDIATION_ATTEMPTS || '1' }}
           VAR_RELEASE_LABEL: ${{ vars.RELEASE_LABEL || 'auto-release:patch' }}
@@ -148,8 +149,16 @@ jobs:
         run: |
           set -euo pipefail
 
-          DRY_RUN="${INPUT_DRY_RUN:-$VAR_DRY_RUN}"
-          [[ -z "$DRY_RUN" ]] && DRY_RUN="true"
+          if [[ -n "$INPUT_DRY_RUN" ]]; then
+            DRY_RUN="$INPUT_DRY_RUN"
+          elif [[ -n "$VAR_DEPENDABOT_DRY_RUN" ]]; then
+            DRY_RUN="$VAR_DEPENDABOT_DRY_RUN"
+          elif [[ -n "$VAR_AGENT_DRY_RUN" ]]; then
+            echo "::warning::Repository variable AGENT_DRY_RUN is deprecated and will be removed in v2; rename it to DEPENDABOT_DRY_RUN."
+            DRY_RUN="$VAR_AGENT_DRY_RUN"
+          else
+            DRY_RUN="true"
+          fi
 
           AUTO_MERGE_SEMVER="${INPUT_AUTO_MERGE_SEMVER:-$VAR_AUTO_MERGE_SEMVER}"
           [[ -z "$AUTO_MERGE_SEMVER" ]] && AUTO_MERGE_SEMVER="minor"
@@ -562,7 +571,7 @@ jobs:
           fi
 
           if [[ "$DRY_RUN" == "true" ]]; then
-            GH_TOKEN="$APP_TOKEN" gh pr comment "$PR_NUMBER" -R "$REPO" --body "[DRY RUN] Dependabot Agent saw red CI (${CI_CONCLUSION}) on checks: ${FAILED_JOBS_SUMMARY}. With AGENT_DRY_RUN=false it would run a headless agy remediation attempt (--effort xhigh) limited to manifests/lockfiles for ${DEP_NAMES}."
+            GH_TOKEN="$APP_TOKEN" gh pr comment "$PR_NUMBER" -R "$REPO" --body "[DRY RUN] Dependabot Agent saw red CI (${CI_CONCLUSION}) on checks: ${FAILED_JOBS_SUMMARY}. With DEPENDABOT_DRY_RUN=false it would run a headless agy remediation attempt (--effort xhigh) limited to manifests/lockfiles for ${DEP_NAMES}."
             write_output "can_remediate" "false"
             write_output "escalate_reason" ""
             exit 0
@@ -992,7 +1001,7 @@ jobs:
 
           Summary: ${SUMMARY}
 
-          With \`AGENT_DRY_RUN=false\`, this run would:
+          With \`DEPENDABOT_DRY_RUN=false\`, this run would:
           1. ${LABEL_PLAN}
           2. Approve PR #${PR_NUMBER}
           3. Run \`gh pr merge ${PR_NUMBER} --squash\`

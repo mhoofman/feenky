@@ -29,13 +29,13 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the full charter, hat model, autonomy
   - `APP_PRIVATE_KEY` — GitHub App private key.
 - Configure repository variables (optional defaults; can also be passed as `with:` inputs):
   - `APP_CLIENT_ID` — GitHub App client ID (required if not passed via `with.app_client_id`).
-  - `AGENT_DRY_RUN` — `"true"` (default) or `"false"`.
+  - `DEPENDABOT_DRY_RUN` — `"true"` (default) or `"false"` for the Dependabot Agent (deprecated `v1` fallback: `AGENT_DRY_RUN`).
   - `BUILDER_DRY_RUN` — `"true"` (default) or `"false"` for the Builder hat.
   - `BUILDER_MAX_OPEN_PRS` — `"1"` (default) WIP cap for open non-Dependabot Feenky PRs.
   - `BUILDER_MAX_FOLLOWUP_ATTEMPTS` — `"2"` (default) bounded retry cap for Builder/ChatOps follow-ups.
   - `CHATOPS_DRY_RUN` — optional override for `@feenky` ChatOps (falls back to `BUILDER_DRY_RUN`, then `"true"`).
   - `PR_REVIEW_DRY_RUN` — `"true"` (default) or `"false"` for the Tier 0 PR Reviewer hat.
-  - `CI_AUTOFIX_DRY_RUN` — optional override for opt-in CI Autofix (falls back to `AGENT_DRY_RUN`, then `"true"`).
+  - `CI_AUTOFIX_DRY_RUN` — optional override for opt-in CI Autofix (falls back to `DEPENDABOT_DRY_RUN`, deprecated `AGENT_DRY_RUN`, then `"true"`).
   - `CI_AUTOFIX_MAX_ATTEMPTS` — optional override for opt-in CI Autofix retry cap (falls back to `MAX_REMEDIATION_ATTEMPTS`, then `"1"`).
   - `FEENKY_ALLOWED_ACTORS` — optional comma-separated GitHub logins authorized to trigger/approve Builder and `@feenky` ChatOps runs (defaults to repository owner).
   - `FLEET_REPOS` — optional comma-separated `owner/repo` list for Fleet Patrol (default: `mhoofman/feenky,mhoofman/playtubes,mhoofman/live_timing`).
@@ -65,7 +65,7 @@ on:
         type: number
         required: true
       dry_run:
-        description: "Override AGENT_DRY_RUN repo variable (blank uses repo var)"
+        description: "Override DEPENDABOT_DRY_RUN repo variable (blank uses repo var)"
         type: choice
         options: ["", "true", "false"]
         default: ""

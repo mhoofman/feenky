@@ -9,7 +9,7 @@ on:
         required: false
         default: ""
       dry_run:
-        description: "Override CI_AUTOFIX_DRY_RUN / AGENT_DRY_RUN repo var ('true' or 'false'; default: 'true')"
+        description: "Override CI_AUTOFIX_DRY_RUN / DEPENDABOT_DRY_RUN repo var ('true' or 'false'; default: 'true')"
         type: string
         required: false
         default: ""
@@ -158,7 +158,8 @@ jobs:
           INPUT_SNS_TOPIC_ARN: ${{ inputs.sns_topic_arn }}
           INPUT_AWS_REGION: ${{ inputs.aws_region }}
           VAR_CI_AUTOFIX_DRY_RUN: ${{ vars.CI_AUTOFIX_DRY_RUN || '' }}
-          VAR_AGENT_DRY_RUN: ${{ vars.AGENT_DRY_RUN || 'true' }}
+          VAR_DEPENDABOT_DRY_RUN: ${{ vars.DEPENDABOT_DRY_RUN || '' }}
+          VAR_AGENT_DRY_RUN: ${{ vars.AGENT_DRY_RUN || '' }}
           VAR_ALLOWED_ACTORS: ${{ vars.FEENKY_ALLOWED_ACTORS || '' }}
           VAR_CI_AUTOFIX_MAX_ATTEMPTS: ${{ vars.CI_AUTOFIX_MAX_ATTEMPTS || '' }}
           VAR_MAX_REMEDIATION_ATTEMPTS: ${{ vars.MAX_REMEDIATION_ATTEMPTS || '1' }}
@@ -168,8 +169,18 @@ jobs:
         run: |
           set -euo pipefail
 
-          DRY_RUN="${INPUT_DRY_RUN:-${VAR_CI_AUTOFIX_DRY_RUN:-$VAR_AGENT_DRY_RUN}}"
-          [[ -z "$DRY_RUN" ]] && DRY_RUN="true"
+          if [[ -n "$INPUT_DRY_RUN" ]]; then
+            DRY_RUN="$INPUT_DRY_RUN"
+          elif [[ -n "$VAR_CI_AUTOFIX_DRY_RUN" ]]; then
+            DRY_RUN="$VAR_CI_AUTOFIX_DRY_RUN"
+          elif [[ -n "$VAR_DEPENDABOT_DRY_RUN" ]]; then
+            DRY_RUN="$VAR_DEPENDABOT_DRY_RUN"
+          elif [[ -n "$VAR_AGENT_DRY_RUN" ]]; then
+            echo "::warning::Repository variable AGENT_DRY_RUN is deprecated and will be removed in v2; set CI_AUTOFIX_DRY_RUN or DEPENDABOT_DRY_RUN instead."
+            DRY_RUN="$VAR_AGENT_DRY_RUN"
+          else
+            DRY_RUN="true"
+          fi
 
           ALLOWED_ACTORS="${INPUT_ALLOWED_ACTORS:-$VAR_ALLOWED_ACTORS}"
           AUTOFIX_LABEL="${INPUT_AUTOFIX_LABEL:-feenky:autofix}"

@@ -1,4 +1,6 @@
 import importlib.util
+import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -174,6 +176,185 @@ class TestValidateRepoScriptModes(unittest.TestCase):
                 check=True,
             )
             validate_repo.validate_script_executables(root)
+
+
+@unittest.skipUnless(HAS_YAML, "PyYAML is required to inspect workflow YAML")
+class TestDryRunResolution(unittest.TestCase):
+    REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+
+    def _load_step(self, rel_path: str, job_name: str, step_id: str) -> dict:
+        import yaml
+
+        workflow_path = self.REPO_ROOT / rel_path
+        with workflow_path.open("r", encoding="utf-8") as fh:
+            data = yaml.safe_load(fh)
+        for step in data["jobs"][job_name]["steps"]:
+            if step.get("id") == step_id:
+                return step
+        self.fail(f"Step {step_id!r} not found in {rel_path} / {job_name}")
+
+    def _run_dry_run_block(self, run_script: str, env_vars: dict[str, str]) -> tuple[str, str]:
+        match = re.search(
+            r'if \[\[ -n "\$INPUT_DRY_RUN" \]\]; then.*?^fi',
+            run_script,
+            re.DOTALL | re.MULTILINE,
+        )
+        self.assertIsNotNone(match, "Could not find DRY_RUN resolution block")
+        block = match.group(0)
+        script = f'{block}\nprintf "%s" "$DRY_RUN"\n'
+        proc_env = {**os.environ, **env_vars}
+        res = subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", script],
+            env=proc_env,
+            text=True,
+            capture_output=True,
+        )
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        return res.stdout, res.stderr
+
+    def test_dependabot_agent_dry_run_resolution(self) -> None:
+        step = self._load_step(".github/workflows/dependabot-agent.yml", "agent", "resolve")
+        env = step["env"]
+        self.assertEqual(
+            env.get("VAR_DEPENDABOT_DRY_RUN"), "${{ vars.DEPENDABOT_DRY_RUN || '' }}"
+        )
+        self.assertEqual(env.get("VAR_AGENT_DRY_RUN"), "${{ vars.AGENT_DRY_RUN || '' }}")
+
+        run_script = step["run"]
+
+        # 1. Explicit input overrides both repo variables without warning
+        out, err = self._run_dry_run_block(
+            run_script,
+            {
+                "INPUT_DRY_RUN": "false",
+                "VAR_DEPENDABOT_DRY_RUN": "true",
+                "VAR_AGENT_DRY_RUN": "true",
+            },
+        )
+        lines = out.splitlines()
+        self.assertEqual(lines[-1], "false")
+        self.assertNotIn("::warning::", out + err)
+
+        # 2. DEPENDABOT_DRY_RUN overrides AGENT_DRY_RUN without warning
+        out, err = self._run_dry_run_block(
+            run_script,
+            {
+                "INPUT_DRY_RUN": "",
+                "VAR_DEPENDABOT_DRY_RUN": "false",
+                "VAR_AGENT_DRY_RUN": "true",
+            },
+        )
+        self.assertEqual(out.splitlines()[-1], "false")
+        self.assertNotIn("::warning::", out + err)
+
+        # 3. Legacy AGENT_DRY_RUN fallback works and emits deprecation warning
+        out, err = self._run_dry_run_block(
+            run_script,
+            {
+                "INPUT_DRY_RUN": "",
+                "VAR_DEPENDABOT_DRY_RUN": "",
+                "VAR_AGENT_DRY_RUN": "false",
+            },
+        )
+        self.assertEqual(out.splitlines()[-1], "false")
+        self.assertIn("::warning::", out)
+        self.assertIn("AGENT_DRY_RUN", out)
+        self.assertIn("DEPENDABOT_DRY_RUN", out)
+
+        # 4. Default when all are empty is 'true' without warning
+        out, err = self._run_dry_run_block(
+            run_script,
+            {
+                "INPUT_DRY_RUN": "",
+                "VAR_DEPENDABOT_DRY_RUN": "",
+                "VAR_AGENT_DRY_RUN": "",
+            },
+        )
+        self.assertEqual(out.splitlines()[-1], "true")
+        self.assertNotIn("::warning::", out + err)
+
+    def test_ci_autofix_agent_dry_run_resolution(self) -> None:
+        step = self._load_step(
+            ".github/workflows/ci-autofix-agent.yml", "feenky-ci-autofix", "preflight"
+        )
+        env = step["env"]
+        self.assertEqual(
+            env.get("VAR_CI_AUTOFIX_DRY_RUN"), "${{ vars.CI_AUTOFIX_DRY_RUN || '' }}"
+        )
+        self.assertEqual(
+            env.get("VAR_DEPENDABOT_DRY_RUN"), "${{ vars.DEPENDABOT_DRY_RUN || '' }}"
+        )
+        self.assertEqual(env.get("VAR_AGENT_DRY_RUN"), "${{ vars.AGENT_DRY_RUN || '' }}")
+
+        run_script = step["run"]
+
+        # 1. Explicit input overrides all vars without warning
+        out, err = self._run_dry_run_block(
+            run_script,
+            {
+                "INPUT_DRY_RUN": "false",
+                "VAR_CI_AUTOFIX_DRY_RUN": "true",
+                "VAR_DEPENDABOT_DRY_RUN": "true",
+                "VAR_AGENT_DRY_RUN": "true",
+            },
+        )
+        self.assertEqual(out.splitlines()[-1], "false")
+        self.assertNotIn("::warning::", out + err)
+
+        # 2. CI_AUTOFIX_DRY_RUN overrides DEPENDABOT_DRY_RUN and AGENT_DRY_RUN without warning
+        out, err = self._run_dry_run_block(
+            run_script,
+            {
+                "INPUT_DRY_RUN": "",
+                "VAR_CI_AUTOFIX_DRY_RUN": "false",
+                "VAR_DEPENDABOT_DRY_RUN": "true",
+                "VAR_AGENT_DRY_RUN": "true",
+            },
+        )
+        self.assertEqual(out.splitlines()[-1], "false")
+        self.assertNotIn("::warning::", out + err)
+
+        # 3. DEPENDABOT_DRY_RUN overrides AGENT_DRY_RUN without warning
+        out, err = self._run_dry_run_block(
+            run_script,
+            {
+                "INPUT_DRY_RUN": "",
+                "VAR_CI_AUTOFIX_DRY_RUN": "",
+                "VAR_DEPENDABOT_DRY_RUN": "false",
+                "VAR_AGENT_DRY_RUN": "true",
+            },
+        )
+        self.assertEqual(out.splitlines()[-1], "false")
+        self.assertNotIn("::warning::", out + err)
+
+        # 4. Legacy AGENT_DRY_RUN fallback works and emits deprecation warning
+        out, err = self._run_dry_run_block(
+            run_script,
+            {
+                "INPUT_DRY_RUN": "",
+                "VAR_CI_AUTOFIX_DRY_RUN": "",
+                "VAR_DEPENDABOT_DRY_RUN": "",
+                "VAR_AGENT_DRY_RUN": "false",
+            },
+        )
+        self.assertEqual(out.splitlines()[-1], "false")
+        self.assertIn("::warning::", out)
+        self.assertIn("AGENT_DRY_RUN", out)
+        self.assertIn("CI_AUTOFIX_DRY_RUN", out)
+        self.assertIn("DEPENDABOT_DRY_RUN", out)
+
+        # 5. Default when all are empty is 'true' without warning
+        out, err = self._run_dry_run_block(
+            run_script,
+            {
+                "INPUT_DRY_RUN": "",
+                "VAR_CI_AUTOFIX_DRY_RUN": "",
+                "VAR_DEPENDABOT_DRY_RUN": "",
+                "VAR_AGENT_DRY_RUN": "",
+            },
+        )
+        self.assertEqual(out.splitlines()[-1], "true")
+        self.assertNotIn("::warning::", out + err)
 
 
 if __name__ == "__main__":
