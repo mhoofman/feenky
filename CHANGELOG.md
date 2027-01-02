@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.5.1](https://github.com/mhoofman/feenky/compare/v1.5.0...v1.5.1) (2027-01-02)
+
+
+### Changed
+
+* migrate AGENT_DRY_RUN to DEPENDABOT_DRY_RUN ([#26](https://github.com/mhoofman/feenky/issues/26)) ([#31](https://github.com/mhoofman/feenky/issues/31)) ([@mhoofman](https://github.com/mhoofman)) ([cdcd134](https://github.com/mhoofman/feenky/commit/cdcd1348accd2ed54cf1db707a438ecf103ed9ad))
+
 ## [1.5.0](https://github.com/mhoofman/feenky/compare/v1.4.0...v1.5.0) (2027-01-01)
 
 
