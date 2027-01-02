@@ -1,4 +1,6 @@
 import importlib.util
+import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -174,6 +176,147 @@ class TestValidateRepoScriptModes(unittest.TestCase):
                 check=True,
             )
             validate_repo.validate_script_executables(root)
+
+
+@unittest.skipUnless(HAS_YAML, "PyYAML is required to inspect workflow YAML")
+class TestDryRunResolution(unittest.TestCase):
+    REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+
+    def _load_step(self, rel_path: str, job_name: str, step_id: str) -> dict:
+        import yaml
+
+        workflow_path = self.REPO_ROOT / rel_path
+        with workflow_path.open("r", encoding="utf-8") as fh:
+            data = yaml.safe_load(fh)
+        for step in data["jobs"][job_name]["steps"]:
+            if step.get("id") == step_id:
+                return step
+        self.fail(f"Step {step_id!r} not found in {rel_path} / {job_name}")
+
+    def _run_dry_run_block(self, run_script: str, env_vars: dict[str, str]) -> str:
+        match = re.search(
+            r'^DRY_RUN=.*\n\[\[ -z "\$DRY_RUN" \]\] && DRY_RUN="true"$',
+            run_script,
+            re.MULTILINE,
+        )
+        self.assertIsNotNone(match, "Could not find DRY_RUN resolution block")
+        block = match.group(0)
+        script = f'{block}\nprintf "%s" "$DRY_RUN"\n'
+        proc_env = {**os.environ, **env_vars}
+        res = subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", script],
+            env=proc_env,
+            text=True,
+            capture_output=True,
+        )
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        return res.stdout
+
+    def test_dependabot_agent_dry_run_resolution(self) -> None:
+        rel_path = ".github/workflows/dependabot-agent.yml"
+        raw_text = (self.REPO_ROOT / rel_path).read_text(encoding="utf-8")
+        self.assertNotIn("AGENT_DRY_RUN", raw_text)
+
+        step = self._load_step(rel_path, "agent", "resolve")
+        env = step["env"]
+        self.assertEqual(env.get("VAR_DRY_RUN"), "${{ vars.DEPENDABOT_DRY_RUN || 'true' }}")
+
+        run_script = step["run"]
+
+        # 1. Explicit input overrides repo variable
+        self.assertEqual(
+            self._run_dry_run_block(
+                run_script,
+                {"INPUT_DRY_RUN": "false", "VAR_DRY_RUN": "true"},
+            ),
+            "false",
+        )
+
+        # 2. DEPENDABOT_DRY_RUN applies when input is blank
+        self.assertEqual(
+            self._run_dry_run_block(
+                run_script,
+                {"INPUT_DRY_RUN": "", "VAR_DRY_RUN": "false"},
+            ),
+            "false",
+        )
+
+        # 3. Default when both are empty is 'true'
+        self.assertEqual(
+            self._run_dry_run_block(
+                run_script,
+                {"INPUT_DRY_RUN": "", "VAR_DRY_RUN": ""},
+            ),
+            "true",
+        )
+
+    def test_ci_autofix_agent_dry_run_resolution(self) -> None:
+        rel_path = ".github/workflows/ci-autofix-agent.yml"
+        raw_text = (self.REPO_ROOT / rel_path).read_text(encoding="utf-8")
+        self.assertNotIn("AGENT_DRY_RUN", raw_text)
+
+        step = self._load_step(rel_path, "feenky-ci-autofix", "preflight")
+        env = step["env"]
+        self.assertEqual(
+            env.get("VAR_CI_AUTOFIX_DRY_RUN"), "${{ vars.CI_AUTOFIX_DRY_RUN || '' }}"
+        )
+        self.assertEqual(
+            env.get("VAR_DEPENDABOT_DRY_RUN"), "${{ vars.DEPENDABOT_DRY_RUN || 'true' }}"
+        )
+
+        run_script = step["run"]
+
+        # 1. Explicit input overrides all vars
+        self.assertEqual(
+            self._run_dry_run_block(
+                run_script,
+                {
+                    "INPUT_DRY_RUN": "false",
+                    "VAR_CI_AUTOFIX_DRY_RUN": "true",
+                    "VAR_DEPENDABOT_DRY_RUN": "true",
+                },
+            ),
+            "false",
+        )
+
+        # 2. CI_AUTOFIX_DRY_RUN overrides DEPENDABOT_DRY_RUN
+        self.assertEqual(
+            self._run_dry_run_block(
+                run_script,
+                {
+                    "INPUT_DRY_RUN": "",
+                    "VAR_CI_AUTOFIX_DRY_RUN": "false",
+                    "VAR_DEPENDABOT_DRY_RUN": "true",
+                },
+            ),
+            "false",
+        )
+
+        # 3. DEPENDABOT_DRY_RUN applies when input and CI_AUTOFIX_DRY_RUN are blank
+        self.assertEqual(
+            self._run_dry_run_block(
+                run_script,
+                {
+                    "INPUT_DRY_RUN": "",
+                    "VAR_CI_AUTOFIX_DRY_RUN": "",
+                    "VAR_DEPENDABOT_DRY_RUN": "false",
+                },
+            ),
+            "false",
+        )
+
+        # 4. Default when all are empty is 'true'
+        self.assertEqual(
+            self._run_dry_run_block(
+                run_script,
+                {
+                    "INPUT_DRY_RUN": "",
+                    "VAR_CI_AUTOFIX_DRY_RUN": "",
+                    "VAR_DEPENDABOT_DRY_RUN": "",
+                },
+            ),
+            "true",
+        )
 
 
 if __name__ == "__main__":

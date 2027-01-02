@@ -11,7 +11,7 @@ on:
         type: string
         required: true
       dry_run:
-        description: "Override CI_AUTOFIX_DRY_RUN / AGENT_DRY_RUN repo var ('true' or 'false')"
+        description: "Override CI_AUTOFIX_DRY_RUN / DEPENDABOT_DRY_RUN repo var ('true' or 'false')"
         type: string
         required: false
         default: ""
