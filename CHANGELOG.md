@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.5.2](https://github.com/mhoofman/feenky/compare/v1.5.1...v1.5.2) (2027-01-02)
+
+
+### Security
+
+* **pr-review:** defer GitHub App token minting until after preflight and dry-run checks ([#33](https://github.com/mhoofman/feenky/issues/33)) ([@mhoofman](https://github.com/mhoofman)) ([d627f93](https://github.com/mhoofman/feenky/commit/d627f93d67f5f0f872003def61a5a091176c78ea))
+
+
+### Fixed
+
+* use github.token with actions:read to fetch failed CI logs ([#35](https://github.com/mhoofman/feenky/issues/35)) ([@mhoofman](https://github.com/mhoofman)) ([5515ef7](https://github.com/mhoofman/feenky/commit/5515ef7d5d684190ee0965bfdf94414e346a5411))
+
 ## [1.5.1](https://github.com/mhoofman/feenky/compare/v1.5.0...v1.5.1) (2027-01-02)
 
 
